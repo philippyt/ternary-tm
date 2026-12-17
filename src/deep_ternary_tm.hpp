@@ -42,7 +42,8 @@ struct BlockConfig {
 
 struct DTTMConfig {
     int num_classes = 10;
-    int l0_channels = 96;        // 96 orthogonal pure-integer ternary channels (exact 3x32 AVX2 lanes!)
+    VisionMode vision_mode = VisionMode::FULL_96;
+    int l0_channels = 96;        // 96 (full96), 32 (hog/edge), or 48 (color) pure-integer ternary channels
     int grade_cap = 4;           // Graded Kleene Clipped-ReLU strength cap per patch (1..4)
     int quad_cap = 6;            // Per-quadrant/strip pooled strength cap
     int global_cap = 8;          // Global pooled strength cap
@@ -159,7 +160,8 @@ struct DeepTernaryTM {
 
         int cur_H = 32;
         int cur_W = 32;
-        int cur_C = (cfg.l0_channels >= 96) ? 96 : ((cfg.l0_channels >= 64) ? 64 : 48);
+        int cur_C = l0_channels_for_mode(cfg.vision_mode, cfg.l0_channels);
+        cfg.l0_channels = cur_C;
         const int l0_C = cur_C;
 
         for (size_t i = 0; i < L; ++i) {
@@ -236,13 +238,16 @@ struct DeepTernaryTM {
         has_wide_head = cfg.use_wide_head && (cfg.wide_head_clauses > 0) && (head_in_H >= 5) && (head_in_W >= 5);
         if (has_wide_head) {
             int wide_max_inc = std::min(48, cfg.head_max_inc + 4);
+            bool stricter = (cfg.head_abs_num * 5 > 2 * cfg.head_abs_den);
+            int w_abs_num = stricter ? cfg.head_abs_num : 2;
+            int w_abs_den = stricter ? cfg.head_abs_den : 5;
             wide_head.init(
                 cfg.num_classes, cfg.wide_head_clauses,
                 head_in_H, head_in_W, head_in_C,
                 /*k_patch=*/5, /*stride=*/1, rng,
                 cfg.head_T_margin, 128,
                 cfg.head_spec_num, cfg.head_spec_den,
-                wide_max_inc, /*abs_num=*/2, /*abs_den=*/5,
+                wide_max_inc, w_abs_num, w_abs_den,
                 true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
                 cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct
             );
@@ -396,8 +401,8 @@ struct DeepTernaryTM {
             ws.post_pool_maps.resize(L);
         }
 
-        // Layer 0: Native 96ch Ternary Vision Front-End + optional Kleene-0 Cutout!
-        encode_vision_ternary(img, ws.layer0, cfg.l0_channels);
+        // Layer 0: Native Ternary Vision Front-End (full96 / hog32 / edge32 / color48) + optional Kleene-0 Cutout!
+        encode_vision_ternary(img, ws.layer0, cfg.l0_channels, cfg.vision_mode);
         if (cutout_box > 0 && cutout_seed != 0) {
             FastRNG crng(cutout_seed);
             if (crng.next_u32() & 1U) { // Apply Kleene-0 Cutout on 50% of training images
@@ -891,7 +896,8 @@ struct DeepTernaryTM {
         long long l0_tot = l0_stats.pos + l0_stats.zero + l0_stats.neg;
         std::cout << "  [Layer 0   ] +1=" << std::fixed << std::setprecision(1)
                   << pct(l0_stats.pos, l0_tot) << "%  0=" << pct(l0_stats.zero, l0_tot)
-                  << "%  -1=" << pct(l0_stats.neg, l0_tot) << "% (" << cfg.l0_channels << "ch)\n";
+                  << "%  -1=" << pct(l0_stats.neg, l0_tot) << "% (" << vision_mode_name(cfg.vision_mode)
+                  << ", " << cfg.l0_channels << "ch)\n";
         for (size_t i = 0; i < conv_layers.size(); ++i) {
             long long tot = conv_stats[i].pos + conv_stats[i].zero + conv_stats[i].neg;
             const char* tag = cfg.blocks[i].dense_concat ? " DNS"
