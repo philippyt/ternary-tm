@@ -42,22 +42,30 @@ struct BlockConfig {
 
 struct DTTMConfig {
     int num_classes = 10;
-    int l0_channels = 64;        // 64 orthogonal ternary channels
+    int l0_channels = 96;        // 96 orthogonal pure-integer ternary channels (exact 3x32 AVX2 lanes!)
     int grade_cap = 4;           // Graded Kleene Clipped-ReLU strength cap per patch (1..4)
-    int quad_cap = 6;            // Per-quadrant pooled strength cap
+    int quad_cap = 6;            // Per-quadrant/strip pooled strength cap
     int global_cap = 8;          // Global pooled strength cap
     int cutout_size = 6;         // Native Kleene-0 Cutout box size during training (0=off)
+    uint32_t drop_num = 1;       // Native Drop-Clause numerator (1/4 = 25% dropped per train image)
+    uint32_t drop_den = 4;       // Native Drop-Clause denominator (0 or 1 = off)
+    int neg_hard_pct = 70;       // % of negative updates targeting hardest_wrong (70 normal, 90 specialist)
+    int focus_margin = 0;        // Hard-margin focus threshold (0=off; >0 skips easy images with 75% prob)
     std::vector<BlockConfig> blocks;
+    bool use_hires_head = true;  // HiRes32Head (5x5 s2 directly on 32x32 L0 -> preserves cat ears/snouts!)
     bool use_conv_head = true;
     bool use_dual_head = true;   // CoarseConvHead (8x8) + Spatial Pyramid GlobalHead (4x4+2x2+1x1)
     bool use_fine_head = true;   // FineConvHead (3x3 s2 on Stage 1 16x16 map -> catches tiny parts!)
     bool use_wide_head = true;   // WideConvHead (5x5 s1 on Stage 3 8x8 map -> whole-object geometry!)
+    int hires_patch = 5;
+    int hires_stride = 2;
     int head_patch = 3;
     int head_stride = 1;
-    int fine_head_clauses = 6000;
-    int head_clauses = 9000;
-    int wide_head_clauses = 7000;
-    int flat_head_clauses = 6000;
+    int hires_head_clauses = 6000;
+    int fine_head_clauses = 8000;
+    int head_clauses = 8000;
+    int wide_head_clauses = 6000;
+    int flat_head_clauses = 5000;
     int head_T_margin = 2600;
     int head_max_inc = 44;
     uint32_t head_spec_num = 127;
@@ -119,6 +127,7 @@ struct DeepTernaryTM {
     std::vector<int> block_out_H;
     std::vector<int> block_out_W;
 
+    ConvHeadTMLayer hires_head;  // Attached directly to Layer 0 (32x32, 5x5 s2 -> 14x14 ZERO-BLUR parts!)
     ConvHeadTMLayer fine_head;   // Attached to Stage 1 (16x16, 3x3 s2)
     ConvHeadTMLayer conv_head;   // Attached to final Conv stage (8x8, 3x3 s1)
     ConvHeadTMLayer wide_head;   // Attached to final Conv stage (8x8, 5x5 s1 -> 16 wide object patches!)
@@ -127,6 +136,7 @@ struct DeepTernaryTM {
     int head_in_H = 0;
     int head_in_W = 0;
     int head_in_C = 0;
+    bool has_hires_head = false;
     bool has_fine_head = false;
     bool has_wide_head = false;
     bool use_pyramid_flat = false;
@@ -149,7 +159,8 @@ struct DeepTernaryTM {
 
         int cur_H = 32;
         int cur_W = 32;
-        int cur_C = (cfg.l0_channels >= 64) ? 64 : 48;
+        int cur_C = (cfg.l0_channels >= 96) ? 96 : ((cfg.l0_channels >= 64) ? 64 : 48);
+        const int l0_C = cur_C;
 
         for (size_t i = 0; i < L; ++i) {
             const auto& bc = cfg.blocks[i];
@@ -181,6 +192,20 @@ struct DeepTernaryTM {
         head_in_W = cur_W;
         head_in_C = cur_C;
 
+        has_hires_head = cfg.use_hires_head && (cfg.hires_head_clauses > 0);
+        if (has_hires_head) {
+            hires_head.init(
+                cfg.num_classes, cfg.hires_head_clauses,
+                32, 32, l0_C,
+                cfg.hires_patch, cfg.hires_stride, rng,
+                cfg.head_T_margin, 128,
+                cfg.head_spec_num, cfg.head_spec_den,
+                cfg.head_max_inc, /*abs_num=*/3, /*abs_den=*/5,
+                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
+                cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct
+            );
+        }
+
         has_fine_head = cfg.use_fine_head && (L >= 2) && (block_out_H[0] == 16) && (block_out_W[0] == 16);
         if (has_fine_head) {
             fine_head.init(
@@ -190,7 +215,8 @@ struct DeepTernaryTM {
                 cfg.head_T_margin, 128,
                 cfg.head_spec_num, cfg.head_spec_den,
                 cfg.head_max_inc, cfg.head_abs_num, cfg.head_abs_den,
-                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap
+                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
+                cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct
             );
         }
 
@@ -202,7 +228,8 @@ struct DeepTernaryTM {
                 cfg.head_T_margin, 128,
                 cfg.head_spec_num, cfg.head_spec_den,
                 cfg.head_max_inc, cfg.head_abs_num, cfg.head_abs_den,
-                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap
+                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
+                cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct
             );
         }
 
@@ -216,7 +243,8 @@ struct DeepTernaryTM {
                 cfg.head_T_margin, 128,
                 cfg.head_spec_num, cfg.head_spec_den,
                 wide_max_inc, /*abs_num=*/2, /*abs_den=*/5,
-                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap
+                true, cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
+                cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct
             );
         }
 
@@ -236,7 +264,8 @@ struct DeepTernaryTM {
                 cfg.head_T_margin, 128,
                 cfg.head_spec_num, cfg.head_spec_den,
                 cfg.head_max_inc + 12, cfg.flat_abs_num, cfg.flat_abs_den,
-                true, cfg.grade_cap
+                true, cfg.grade_cap,
+                cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct
             );
         }
 
@@ -246,6 +275,7 @@ struct DeepTernaryTM {
     }
 
     void accumulate_swa() {
+        if (has_hires_head) hires_head.accumulate_swa();
         if (has_fine_head) fine_head.accumulate_swa();
         if (cfg.use_conv_head || cfg.use_dual_head) conv_head.accumulate_swa();
         if (has_wide_head) wide_head.accumulate_swa();
@@ -260,6 +290,7 @@ struct DeepTernaryTM {
             std::fill(h.bias_acc.begin(), h.bias_acc.end(), 0);
             h.swa_count = 0;
         };
+        if (has_hires_head) rst(hires_head);
         if (has_fine_head) rst(fine_head);
         if (cfg.use_conv_head || cfg.use_dual_head) rst(conv_head);
         if (has_wide_head) rst(wide_head);
@@ -284,6 +315,7 @@ struct DeepTernaryTM {
             os.write(reinterpret_cast<const char*>(cl.B_dtfa.data()), cl.B_dtfa.size() * sizeof(int8_t));
             os.write(reinterpret_cast<const char*>(cl.W_probe.data()), cl.W_probe.size() * sizeof(int16_t));
         }
+        if (has_hires_head) save_head(hires_head);
         if (has_fine_head) save_head(fine_head);
         if (cfg.use_conv_head || cfg.use_dual_head) save_head(conv_head);
         if (has_wide_head) save_head(wide_head);
@@ -309,6 +341,7 @@ struct DeepTernaryTM {
             is.read(reinterpret_cast<char*>(cl.B_dtfa.data()), cl.B_dtfa.size() * sizeof(int8_t));
             is.read(reinterpret_cast<char*>(cl.W_probe.data()), cl.W_probe.size() * sizeof(int16_t));
         }
+        if (has_hires_head) load_head(hires_head);
         if (has_fine_head) load_head(fine_head);
         if (cfg.use_conv_head || cfg.use_dual_head) load_head(conv_head);
         if (has_wide_head) load_head(wide_head);
@@ -327,6 +360,7 @@ struct DeepTernaryTM {
         std::vector<TernaryMap> post_skip_maps;
         std::vector<TernaryMap> post_pool_maps;
         TernaryMap pyr_p4, pyr_p2, pyr_p1, dual_flat_in;
+        ConvHeadTMLayer::ForwardCache hires_head_cache;
         ConvHeadTMLayer::ForwardCache fine_head_cache;
         ConvHeadTMLayer::ForwardCache conv_head_cache;
         ConvHeadTMLayer::ForwardCache wide_head_cache;
@@ -339,6 +373,7 @@ struct DeepTernaryTM {
         int s = (use_swa && joint_swa_count > 0)
               ? static_cast<int>(joint_bias_acc[y] / joint_swa_count)
               : joint_bias[y];
+        if (has_hires_head) s += ws.hires_head_cache.class_scores[y];
         if (has_fine_head) s += ws.fine_head_cache.class_scores[y];
         if (has_wide_head) s += ws.wide_head_cache.class_scores[y];
         if (cfg.use_dual_head) {
@@ -361,13 +396,21 @@ struct DeepTernaryTM {
             ws.post_pool_maps.resize(L);
         }
 
-        // Layer 0: Native 64ch Ternary Vision Front-End + optional Kleene-0 Cutout!
+        // Layer 0: Native 96ch Ternary Vision Front-End + optional Kleene-0 Cutout!
         encode_vision_ternary(img, ws.layer0, cfg.l0_channels);
         if (cutout_box > 0 && cutout_seed != 0) {
             FastRNG crng(cutout_seed);
             if (crng.next_u32() & 1U) { // Apply Kleene-0 Cutout on 50% of training images
                 apply_kleene_cutout(ws.layer0, crng, cutout_box);
             }
+        }
+
+        const bool is_train = (sample_seed != 0);
+
+        // Direct High-Res 32x32 Head (ZERO pooling blur -> preserves cat ears, snouts, beaks!)
+        if (has_hires_head) {
+            hires_head.forward(ws.layer0, ws.hires_head_cache,
+                               is_train ? (sample_seed ^ 0x1F1F1F1FULL) : 0ULL, use_swa);
         }
 
         const TernaryMap* cur = &ws.layer0;
@@ -411,7 +454,6 @@ struct DeepTernaryTM {
         }
 
         ws.head_input = cur;
-        const bool is_train = (sample_seed != 0);
 
         if (has_fine_head) {
             fine_head.forward(*ws.stage0_out, ws.fine_head_cache,
@@ -430,11 +472,13 @@ struct DeepTernaryTM {
             } else {
                 ternary_pool_2x2(*cur, ws.dual_flat_in, 1);
             }
-            flat_head.forward(ws.dual_flat_in, ws.flat_head_cache, use_swa, is_train);
+            flat_head.forward(ws.dual_flat_in, ws.flat_head_cache, use_swa,
+                              is_train ? (sample_seed ^ 0x3C3C3C3CULL) : 0ULL);
         } else if (cfg.use_conv_head) {
             conv_head.forward(*cur, ws.conv_head_cache, sample_seed, use_swa);
         } else {
-            flat_head.forward(*cur, ws.flat_head_cache, use_swa, is_train);
+            flat_head.forward(*cur, ws.flat_head_cache, use_swa,
+                              is_train ? (sample_seed ^ 0x3C3C3C3CULL) : 0ULL);
         }
 
         int best_y = 0;
@@ -449,28 +493,21 @@ struct DeepTernaryTM {
         return best_y;
     }
 
-    // Pure-integer multi-view test-time ensemble (1, 2, 4, 6, or 10 symmetric views!)
+    // Pure-integer multi-view & multi-scale test-time ensemble (1, 2, 4, 6, 10, 14, or -4 zoom-only views!)
     int forward_tta(const Image32& img, ForwardWorkspace& ws, ForwardWorkspace& ws_aux,
                     bool use_swa = false, int tta_views = 2,
                     int* fine_pred_out = nullptr, int* coarse_pred_out = nullptr,
                     int* wide_pred_out = nullptr, int* flat_pred_out = nullptr,
-                    std::array<int, 10>* scores_out = nullptr) const {
-        forward(img, ws, 0, use_swa);
-        const int base_w = (tta_views >= 6) ? 2 : 1;
+                    std::array<int, 10>* scores_out = nullptr,
+                    int* hires_pred_out = nullptr) const {
         std::array<int, 10> total_scores{};
-        std::array<int, 10> fine_scores{}, coarse_scores{}, wide_scores{}, flat_scores{};
-        for (int y = 0; y < cfg.num_classes; ++y) {
-            total_scores[y] = base_w * combined_score(ws, y, use_swa);
-            if (has_fine_head) fine_scores[y] = base_w * ws.fine_head_cache.class_scores[y];
-            if (cfg.use_conv_head || cfg.use_dual_head) coarse_scores[y] = base_w * ws.conv_head_cache.class_scores[y];
-            if (has_wide_head) wide_scores[y] = base_w * ws.wide_head_cache.class_scores[y];
-            if (!cfg.use_conv_head || cfg.use_dual_head) flat_scores[y] = base_w * ws.flat_head_cache.class_scores[y];
-        }
+        std::array<int, 10> hires_scores{}, fine_scores{}, coarse_scores{}, wide_scores{}, flat_scores{};
 
         auto add_view = [&](const Image32& vimg, int weight) {
             forward(vimg, ws_aux, 0, use_swa);
             for (int y = 0; y < cfg.num_classes; ++y) {
                 total_scores[y] += weight * combined_score(ws_aux, y, use_swa);
+                if (has_hires_head) hires_scores[y] += weight * ws_aux.hires_head_cache.class_scores[y];
                 if (has_fine_head) fine_scores[y] += weight * ws_aux.fine_head_cache.class_scores[y];
                 if (cfg.use_conv_head || cfg.use_dual_head) coarse_scores[y] += weight * ws_aux.conv_head_cache.class_scores[y];
                 if (has_wide_head) wide_scores[y] += weight * ws_aux.wide_head_cache.class_scores[y];
@@ -478,24 +515,59 @@ struct DeepTernaryTM {
             }
         };
 
-        Image32 flipped;
-        if (tta_views >= 2) {
-            flipped = flip_horizontal(img);
-            add_view(flipped, base_w);
-        }
-        if (tta_views >= 4) {
-            add_view(shift_image(img, -2, 0), 1);
-            add_view(shift_image(img, +2, 0), 1);
-        }
-        if (tta_views >= 6) {
-            add_view(shift_image(img, 0, -2), 1);
-            add_view(shift_image(img, 0, +2), 1);
-        }
-        if (tta_views >= 10) {
-            add_view(shift_image(flipped, -2, 0), 1);
-            add_view(shift_image(flipped, +2, 0), 1);
-            add_view(shift_image(flipped, 0, -2), 1);
-            add_view(shift_image(flipped, 0, +2), 1);
+        if (tta_views == -4) {
+            // Zoom-only 4-view chunk (combines bit-exactly with tta=10 -> exact 14x TTA!)
+            Image32 flipped = flip_horizontal(img);
+            forward(zoom_image(img, 2, 0, 0), ws, 0, use_swa);
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                total_scores[y] = combined_score(ws, y, use_swa);
+                if (has_hires_head) hires_scores[y] = ws.hires_head_cache.class_scores[y];
+                if (has_fine_head) fine_scores[y] = ws.fine_head_cache.class_scores[y];
+                if (cfg.use_conv_head || cfg.use_dual_head) coarse_scores[y] = ws.conv_head_cache.class_scores[y];
+                if (has_wide_head) wide_scores[y] = ws.wide_head_cache.class_scores[y];
+                if (!cfg.use_conv_head || cfg.use_dual_head) flat_scores[y] = ws.flat_head_cache.class_scores[y];
+            }
+            add_view(zoom_image(flipped, 2, 0, 0), 1);
+            add_view(zoom_image(img, 2, -1, 0), 1);
+            add_view(zoom_image(img, 2, +1, 0), 1);
+        } else {
+            forward(img, ws, 0, use_swa);
+            const int base_w = (tta_views >= 6) ? 2 : 1;
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                total_scores[y] = base_w * combined_score(ws, y, use_swa);
+                if (has_hires_head) hires_scores[y] = base_w * ws.hires_head_cache.class_scores[y];
+                if (has_fine_head) fine_scores[y] = base_w * ws.fine_head_cache.class_scores[y];
+                if (cfg.use_conv_head || cfg.use_dual_head) coarse_scores[y] = base_w * ws.conv_head_cache.class_scores[y];
+                if (has_wide_head) wide_scores[y] = base_w * ws.wide_head_cache.class_scores[y];
+                if (!cfg.use_conv_head || cfg.use_dual_head) flat_scores[y] = base_w * ws.flat_head_cache.class_scores[y];
+            }
+
+            Image32 flipped;
+            if (tta_views >= 2) {
+                flipped = flip_horizontal(img);
+                add_view(flipped, base_w);
+            }
+            if (tta_views >= 4) {
+                add_view(shift_image(img, -2, 0), 1);
+                add_view(shift_image(img, +2, 0), 1);
+            }
+            if (tta_views >= 6) {
+                add_view(shift_image(img, 0, -2), 1);
+                add_view(shift_image(img, 0, +2), 1);
+            }
+            if (tta_views >= 10) {
+                add_view(shift_image(flipped, -2, 0), 1);
+                add_view(shift_image(flipped, +2, 0), 1);
+                add_view(shift_image(flipped, 0, -2), 1);
+                add_view(shift_image(flipped, 0, +2), 1);
+            }
+            if (tta_views >= 14) {
+                // 4 pure-integer fixed-point bilinear zoom views (cat/dog multi-scale invariance!)
+                add_view(zoom_image(img, 2, 0, 0), 1);
+                add_view(zoom_image(flipped, 2, 0, 0), 1);
+                add_view(zoom_image(img, 2, -1, 0), 1);
+                add_view(zoom_image(img, 2, +1, 0), 1);
+            }
         }
 
         auto argmax10 = [&](const std::array<int, 10>& sc) {
@@ -503,6 +575,7 @@ struct DeepTernaryTM {
             for (int y = 1; y < cfg.num_classes; ++y) if (sc[y] > sc[b]) b = y;
             return b;
         };
+        if (hires_pred_out) *hires_pred_out = argmax10(hires_scores);
         if (fine_pred_out) *fine_pred_out = argmax10(fine_scores);
         if (coarse_pred_out) *coarse_pred_out = argmax10(coarse_scores);
         if (wide_pred_out) *wide_pred_out = argmax10(wide_scores);
@@ -535,6 +608,10 @@ struct DeepTernaryTM {
         joint_bias[true_label] = std::clamp(joint_bias[true_label] + bstep, -blim, blim);
         joint_bias[hardest_wrong] = std::clamp(joint_bias[hardest_wrong] - bstep, -blim, blim);
 
+        if (has_hires_head) {
+            hires_head.update_joint_weights(true_label, hardest_wrong,
+                                            ws.hires_head_cache, p_num, eff_den, w_max_lim, rng);
+        }
         if (has_fine_head) {
             fine_head.update_joint_weights(true_label, hardest_wrong,
                                            ws.fine_head_cache, p_num, eff_den, w_max_lim, rng);
@@ -554,6 +631,7 @@ struct DeepTernaryTM {
     }
 
     void decay_head_weights(int div) {
+        if (has_hires_head) hires_head.decay_weights(div);
         if (has_fine_head) fine_head.decay_weights(div);
         if (cfg.use_conv_head || cfg.use_dual_head) conv_head.decay_weights(div);
         if (has_wide_head) wide_head.decay_weights(div);
@@ -588,10 +666,25 @@ struct DeepTernaryTM {
             joint_bias[jt_wrong] = std::clamp(joint_bias[jt_wrong] - step, -cfg.head_T_margin * 2, cfg.head_T_margin * 2);
         }
 
+        // Hard-Margin Specialist Mode: skip easy already-solved samples with 75% prob so clauses focus on hard splits (cat<->dog!)
+        if (cfg.focus_margin > 0 && (jt_true - jt_wrong_s) > cfg.focus_margin) {
+            if ((rng.next_u32() & 3U) != 0U) return;
+        }
+
         std::vector<int32_t> cur_votes;
         std::vector<int32_t> fine_stage0_votes;
         std::vector<int32_t> wide_stage_votes;
         std::vector<int8_t> class_err(cfg.num_classes, 0);
+
+        if (has_hires_head) {
+            std::vector<int32_t> dummy_votes;
+            std::vector<int8_t> hires_err;
+            hires_head.backward_and_update(true_label, ws.layer0, ws.hires_head_cache,
+                                           dummy_votes, hires_err, false, rng);
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                class_err[y] = static_cast<int8_t>(class_err[y] + hires_err[y]);
+            }
+        }
 
         if (has_fine_head) {
             std::vector<int8_t> fine_err;
@@ -701,7 +794,7 @@ struct DeepTernaryTM {
                 conv_target_votes = full_out_votes;
             }
 
-            // v4 Direct Local Quadrant-Pooled Supervised Probe (replaces noisy uniform global DTFA!)
+            // Direct Local Quadrant-Pooled Supervised Probe
             if (use_dtfa) {
                 conv_layers[i].add_local_probe_votes(true_label, cache, conv_target_votes, eff_dtfa);
             }
@@ -748,7 +841,8 @@ struct DeepTernaryTM {
                           LayerStats& fine_stats,
                           LayerStats& head_stats,
                           LayerStats& wide_stats,
-                          LayerStats& flat_stats) const {
+                          LayerStats& flat_stats,
+                          LayerStats* hires_stats = nullptr) const {
         auto count_map = [](const TernaryMap& m, LayerStats& st) {
             for (int8_t v : m.data) {
                 if (v > 0) ++st.pos;
@@ -761,6 +855,10 @@ struct DeepTernaryTM {
             count_map(ws.conv_caches[i].out_map, conv_stats[i]);
             conv_stats[i].fires += ws.conv_caches[i].total_fires;
             conv_stats[i].evals += ws.conv_caches[i].total_evals;
+        }
+        if (has_hires_head && hires_stats) {
+            hires_stats->fires += static_cast<long long>(ws.hires_head_cache.active_clauses.size());
+            hires_stats->evals += hires_head.K;
         }
         if (has_fine_head) {
             fine_stats.fires += static_cast<long long>(ws.fine_head_cache.active_clauses.size());
@@ -785,7 +883,8 @@ struct DeepTernaryTM {
                            const LayerStats& fine_stats,
                            const LayerStats& head_stats,
                            const LayerStats& wide_stats,
-                           const LayerStats& flat_stats) const {
+                           const LayerStats& flat_stats,
+                           const LayerStats* hires_stats = nullptr) const {
         auto pct = [](long long a, long long b) -> double {
             return b > 0 ? (100.0 * static_cast<double>(a) / static_cast<double>(b)) : 0.0;
         };
@@ -803,6 +902,10 @@ struct DeepTernaryTM {
                       << "%  -1=" << pct(conv_stats[i].neg, tot)
                       << "% | fire=" << pct(conv_stats[i].fires, conv_stats[i].evals)
                       << "% | avg_inc=" << (conv_layers[i].bank.avg_included_x10() / 10.0) << "\n";
+        }
+        if (has_hires_head && hires_stats) {
+            std::cout << "  [HiRes32Hd ] fire=" << pct(hires_stats->fires, hires_stats->evals)
+                      << "% | avg_inc=" << (hires_head.bank.avg_included_x10() / 10.0) << "\n";
         }
         if (has_fine_head) {
             std::cout << "  [FineHead16] fire=" << pct(fine_stats.fires, fine_stats.evals)

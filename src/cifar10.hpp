@@ -124,4 +124,39 @@ inline Image32 shift_image(const Image32& src, int dx, int dy) {
     return dst;
 }
 
+// Pure-integer fixed-point bilinear center-crop zoom (crop_margin pixels off each edge -> 32x32).
+// Zero floats: uses 8-bit fractional coordinates (0..256) for crisp scale-invariant TTA!
+inline Image32 zoom_image(const Image32& src, int crop_margin = 2, int dx = 0, int dy = 0) {
+    Image32 dst;
+    dst.label = src.label;
+    const int span = std::max(4, 31 - 2 * crop_margin);
+    for (int c = 0; c < 3; ++c) {
+        const uint8_t* sp = src.px.data() + c * 1024;
+        uint8_t* dp = dst.px.data() + c * 1024;
+        for (int y = 0; y < 32; ++y) {
+            int uy = (crop_margin + dy) * 256 + (y * span * 256) / 31;
+            if (uy < 0) uy = 0;
+            if (uy > 31 * 256) uy = 31 * 256;
+            int y0 = uy >> 8;
+            int y1 = std::min(31, y0 + 1);
+            int fy = uy & 255;
+            int iy = 256 - fy;
+            for (int x = 0; x < 32; ++x) {
+                int ux = (crop_margin + dx) * 256 + (x * span * 256) / 31;
+                if (ux < 0) ux = 0;
+                if (ux > 31 * 256) ux = 31 * 256;
+                int x0 = ux >> 8;
+                int x1 = std::min(31, x0 + 1);
+                int fx = ux & 255;
+                int ix = 256 - fx;
+                int top = ix * sp[y0 * 32 + x0] + fx * sp[y0 * 32 + x1];
+                int bot = ix * sp[y1 * 32 + x0] + fx * sp[y1 * 32 + x1];
+                int val = (iy * top + fy * bot + 32768) >> 16;
+                dp[y * 32 + x] = static_cast<uint8_t>(val < 0 ? 0 : (val > 255 ? 255 : val));
+            }
+        }
+    }
+    return dst;
+}
+
 } // namespace dttm

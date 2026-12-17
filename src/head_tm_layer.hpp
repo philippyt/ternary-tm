@@ -21,6 +21,9 @@ struct HeadTMLayer {
     int T_margin = 2000;
     int W_max = 128;
     int grade_cap = 4;
+    uint32_t drop_num = 1;
+    uint32_t drop_den = 4;
+    int neg_hard_pct = 70;
 
     TernaryClauseBank bank;
     // Cache-local layout: W[k * C_PAD + y]
@@ -38,13 +41,17 @@ struct HeadTMLayer {
               int t_margin = 2000, int w_max = 128,
               uint32_t s_num = 127, uint32_t s_den = 128,
               int max_inc = 48, int abs_num = 1, int abs_den = 3,
-              bool use_counting = true, int gr_cap = 4) {
+              bool use_counting = true, int gr_cap = 4,
+              uint32_t dr_num = 1, uint32_t dr_den = 4, int hard_pct = 70) {
         num_classes = n_classes;
         K = num_clauses;
         D = input_dim;
         T_margin = t_margin;
         W_max = w_max;
         grade_cap = std::max(1, gr_cap);
+        drop_num = dr_num;
+        drop_den = dr_den;
+        neg_hard_pct = hard_pct;
 
         bank.init(K, D, rng, s_num, s_den, max_inc, abs_num, abs_den, 0, 12, use_counting);
 
@@ -76,13 +83,16 @@ struct HeadTMLayer {
     }
 
     struct ForwardCache {
-        std::vector<uint8_t> clause_act; // [K] graded Kleene strength in [0..grade_cap]
+        std::vector<uint8_t> clause_act;     // [K] graded Kleene strength in [0..grade_cap]
+        std::vector<uint8_t> clause_dropped; // [K] 1 if dropped by Drop-Clause
         std::vector<int> active_clauses;
         std::vector<int> class_scores;
     };
 
-    int forward(const TernaryMap& in_map, ForwardCache& cache, bool use_swa = false, bool /*need_bits*/ = false) const {
-        bank.eval_all_sparse_graded(in_map.data.data(), grade_cap, cache.clause_act, cache.active_clauses);
+    int forward(const TernaryMap& in_map, ForwardCache& cache, bool use_swa = false, uint64_t sample_seed = 0) const {
+        const bool do_drop = (sample_seed != 0 && drop_num > 0 && drop_den > 1);
+        bank.eval_all_sparse_graded(in_map.data.data(), grade_cap, cache.clause_act, cache.active_clauses,
+                                    do_drop ? sample_seed : 0ULL, drop_num, drop_den, &cache.clause_dropped);
 
         if (use_swa && swa_count > 0) {
             cache.class_scores.resize(num_classes);
@@ -139,13 +149,16 @@ struct HeadTMLayer {
         }
 
         int neg_label = hardest_wrong;
-        if (rng.bounded(100) >= 65) {
+        if (static_cast<int>(rng.bounded(100)) >= neg_hard_pct) {
             neg_label = (true_label + 1 + static_cast<int>(rng.bounded(num_classes - 1))) % num_classes;
         }
 
+        const int eff_T = (drop_num > 0 && drop_den > 1)
+                        ? std::max(200, (T_margin * static_cast<int>(drop_den - drop_num)) / static_cast<int>(drop_den))
+                        : T_margin;
         const int true_score = cache.class_scores[true_label];
         const bool misclassified = (hardest_score >= true_score);
-        const int pair_margin = std::max(40, T_margin / 4);
+        const int pair_margin = std::max(40, eff_T / 4);
 
         // Zero-sum pairwise bias + graded weight updates
         if (hardest_score >= true_score - pair_margin) {
@@ -166,20 +179,20 @@ struct HeadTMLayer {
         for (int y = 0; y < num_classes; ++y) {
             int s = cache.class_scores[y];
             if (y == true_label) {
-                if (s < T_margin || misclassified) class_err[y] = 1;
+                if (s < eff_T || misclassified) class_err[y] = 1;
             } else {
-                if (s > -T_margin || (misclassified && y == hardest_wrong)) class_err[y] = -1;
+                if (s > -eff_T || (misclassified && y == hardest_wrong)) class_err[y] = -1;
             }
         }
 
         const int8_t* z_vec = in_map.data.data();
 
         auto update_class = [&](int y, int target_sign) {
-            int v = std::clamp(cache.class_scores[y], -T_margin, T_margin);
-            uint32_t num = static_cast<uint32_t>(target_sign > 0 ? (T_margin - v) : (T_margin + v));
-            uint32_t den = static_cast<uint32_t>(2 * T_margin);
-            if (misclassified && num < static_cast<uint32_t>(T_margin / 2)) {
-                num = static_cast<uint32_t>(T_margin / 2);
+            int v = std::clamp(cache.class_scores[y], -eff_T, eff_T);
+            uint32_t num = static_cast<uint32_t>(target_sign > 0 ? (eff_T - v) : (eff_T + v));
+            uint32_t den = static_cast<uint32_t>(2 * eff_T);
+            if (misclassified && num < static_cast<uint32_t>(eff_T / 2)) {
+                num = static_cast<uint32_t>(eff_T / 2);
             }
             if (num == 0) return;
 
@@ -189,6 +202,7 @@ struct HeadTMLayer {
             jobs.reserve(pool.size());
 
             for (int k : pool) {
+                if (!cache.clause_dropped.empty() && cache.clause_dropped[k]) continue;
                 if (!rng.bernoulli(num, den)) continue;
                 uint8_t fired = (cache.clause_act[k] > 0) ? 1 : 0;
                 int pol = owner_pol[k];

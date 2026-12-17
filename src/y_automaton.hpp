@@ -364,13 +364,37 @@ struct TernaryClauseBank {
         return static_cast<uint8_t>(g > grade_cap ? grade_cap : g);
     }
 
+    // Pure-integer deterministic SplitMix64 Drop-Clause mask (zero floats, ~3 CPU cycles!)
+    static inline bool drop_clause_skip(uint64_t seed, int k, uint32_t drop_num, uint32_t drop_den) {
+        if (seed == 0 || drop_num == 0 || drop_den <= 1) return false;
+        uint64_t z = seed ^ (static_cast<uint64_t>(k + 1) * 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        if ((drop_den & (drop_den - 1)) == 0) {
+            return (static_cast<uint32_t>(z) & (drop_den - 1U)) < drop_num;
+        }
+        return (static_cast<uint32_t>(z) % drop_den) < drop_num;
+    }
+
     inline void eval_all_sparse_graded(const int8_t* z,
                                        int grade_cap,
                                        std::vector<uint8_t>& out_act,
-                                       std::vector<int>& active_out) const {
+                                       std::vector<int>& active_out,
+                                       uint64_t drop_seed = 0,
+                                       uint32_t drop_num = 0,
+                                       uint32_t drop_den = 0,
+                                       std::vector<uint8_t>* dropped_out = nullptr) const {
         out_act.resize(K);
         active_out.clear();
+        const bool do_drop = (drop_seed != 0 && drop_num > 0 && drop_den > 1);
+        if (dropped_out) dropped_out->assign(K, 0);
         for (int k = 0; k < K; ++k) {
+            if (do_drop && drop_clause_skip(drop_seed, k, drop_num, drop_den)) {
+                out_act[k] = 0;
+                if (dropped_out) (*dropped_out)[k] = 1;
+                continue;
+            }
             uint8_t g = eval_clause_sparse_graded(k, z, grade_cap);
             out_act[k] = g;
             if (g) active_out.push_back(k);
@@ -378,12 +402,13 @@ struct TernaryClauseBank {
     }
 
     // =========================================================================
-    // v4 AVX2 Graded Kleene Clipped-ReLU + 5-Bin Spatial Quadrant-Pyramid Evaluator!
+    // v5 AVX2 Graded Kleene Clipped-ReLU + 8-Bin Spatial Pyramid Evaluator!
     // =========================================================================
     // Evaluates clause k across ALL `n_pos` patches in AVX2 and pools graded strengths
     //   graded[p] = clamp(score[p] - th + 1, 0, grade_cap)
-    // directly into 5 pure-integer spatial bins: [TL, TR, BL, BR, Global] with ZERO extra
-    // clause evaluations! Also returns total firing count and optional best/near-miss patch.
+    // directly into 8 pure-integer spatial bins:
+    //   [0=TL, 1=TR, 2=BL, 3=BR, 4=TopThird, 5=MidThird, 6=BotThird, 7=Global]
+    // with ZERO extra clause evaluations!
     inline int eval_clause_avx2_patches_quad(int k,
                                              const int8_t* lut,
                                              int stride32,
@@ -392,15 +417,14 @@ struct TernaryClauseBank {
                                              int grade_cap,
                                              int quad_cap,
                                              int global_cap,
-                                             uint8_t quad_out[5],
+                                             uint8_t quad_out[8],
                                              uint8_t* out_fire = nullptr,
                                              int* first_fire_pos = nullptr,
                                              int* best_pos_out = nullptr) const {
         const auto& lits = clause_lits[k];
         const int inc = static_cast<int>(lits.size());
         if (inc == 0) {
-            quad_out[0] = quad_out[1] = quad_out[2] = quad_out[3] = 1;
-            quad_out[4] = 1;
+            for (int q = 0; q < 8; ++q) quad_out[q] = 1;
             if (out_fire) std::fill(out_fire, out_fire + n_pos, 1);
             if (first_fire_pos) *first_fire_pos = 0;
             if (best_pos_out) *best_pos_out = 0;
@@ -412,7 +436,7 @@ struct TernaryClauseBank {
         const __m256i v_th = _mm256_set1_epi8(static_cast<char>(th_minus_1));
         const uint32_t* lit_ptr = lits.data();
 
-        int qsum[5] = {0, 0, 0, 0, 0};
+        int qsum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         int total_fires = 0;
         int first_p = -1;
         int best_p = 0;
@@ -461,11 +485,14 @@ struct TernaryClauseBank {
                     int g = sc - th_minus_1; // >= 1
                     if (g > grade_cap) g = grade_cap;
                     uint8_t qm = pos_quad_mask[p];
-                    if (qm & 1U) qsum[0] += g;
-                    if (qm & 2U) qsum[1] += g;
-                    if (qm & 4U) qsum[2] += g;
-                    if (qm & 8U) qsum[3] += g;
-                    qsum[4] += g;
+                    if (qm & 1U)  qsum[0] += g;
+                    if (qm & 2U)  qsum[1] += g;
+                    if (qm & 4U)  qsum[2] += g;
+                    if (qm & 8U)  qsum[3] += g;
+                    if (qm & 16U) qsum[4] += g;
+                    if (qm & 32U) qsum[5] += g;
+                    if (qm & 64U) qsum[6] += g;
+                    qsum[7] += g;
                 }
             }
 
@@ -480,12 +507,12 @@ struct TernaryClauseBank {
         }
 
         if (total_fires > 0) {
-            for (int q = 0; q < 4; ++q) {
+            for (int q = 0; q < 7; ++q) {
                 quad_out[q] = static_cast<uint8_t>(qsum[q] > quad_cap ? quad_cap : qsum[q]);
             }
-            quad_out[4] = static_cast<uint8_t>(qsum[4] > global_cap ? global_cap : qsum[4]);
+            quad_out[7] = static_cast<uint8_t>(qsum[7] > global_cap ? global_cap : qsum[7]);
         } else {
-            quad_out[0] = quad_out[1] = quad_out[2] = quad_out[3] = quad_out[4] = 0;
+            for (int q = 0; q < 8; ++q) quad_out[q] = 0;
         }
         if (first_fire_pos) *first_fire_pos = first_p;
         if (best_pos_out) *best_pos_out = best_p;

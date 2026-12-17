@@ -35,9 +35,20 @@ namespace dttm {
 //   Ch 59..60: Local 3x3 chromatic contrast (RG - m3_RG, BY - m3_BY)
 //   Ch 61    : Chromatic edge strength (|dRG_x|+|dRG_y|+|dBY_x|+|dBY_y|, catches camouflaged shapes)
 //   Ch 62..63: Coarse 5x5 horizontal & vertical luminance gradients
-inline void encode_vision_ternary(const Image32& img, TernaryMap& out, int num_channels = 64) {
-    const bool v3 = (num_channels >= 64);
-    out.resize(32, 32, v3 ? 64 : 48);
+//   --- NEW v5 fine-grained part/shape/thermometer channels (Ch 64..95 -> exact 3x32 AVX2 lanes!) ---
+//   Ch 64..67: 5x5 diagonal gradients (G5_+45, G5_-45), coarse edge orientation (|G5_x|-|G5_y|), coarse edge energy
+//   Ch 68..71: Fine 2nd-derivative Hessian curvature (d2x vertical ridge, d2y horizontal ridge, d2+45, d2-45)
+//   Ch 72..75: Apex/Ear-Tip & Corner detectors (upward V-apex, downward V-apex, corner curvature, 5x5 ring blob)
+//   Ch 76..83: 4-level fine thermometer shading (Y-64, Y-192, R-56, R-200, G-56, G-200, B-56, B-200)
+//   Ch 84..85: High saturation (SAT-80) & 5x5 fur/feather texture roughness
+//   Ch 86..89: 5x5 chromatic center-surround (RG-m5_RG, BY-m5_BY, GM-m5_GM) & warm-vs-luminance (R-mean_Y)
+//   Ch 90..91: Fine R-G & B-Y edge orientation dominance (|dRG_x|-|dRG_y|, |dBY_x|-|dBY_y|)
+//   Ch 92..95: Pure-integer spatial coordinate tags (row third, row half, col center, radial center)
+inline void encode_vision_ternary(const Image32& img, TernaryMap& out, int num_channels = 96) {
+    const int C_out = (num_channels >= 96) ? 96 : ((num_channels >= 64) ? 64 : 48);
+    const bool v3 = (C_out >= 64);
+    const bool v5 = (C_out >= 96);
+    out.resize(32, 32, C_out);
 
     std::array<int, 1024> R{}, G{}, B{}, Y{}, RG{}, BY{}, RB{}, GM{}, SAT{};
 
@@ -97,13 +108,16 @@ inline void encode_vision_ternary(const Image32& img, TernaryMap& out, int num_c
             }
 
             // Ch 8..15: Radius-2 LTP
+            int rough_r2 = 0;
             for (int d = 0; d < 8; ++d) {
                 int ny = clamp_coord(y + 2 * dr1[d]);
                 int nx = clamp_coord(x + 2 * dc1[d]);
-                dst[8 + d] = ternarize(yc - Y[ny * 32 + nx], 8);
+                int diff = yc - Y[ny * 32 + nx];
+                dst[8 + d] = ternarize(diff, 8);
+                rough_r2 += iabs(diff);
             }
 
-            // 3x3 neighborhood values for mean + Sobel + Laplacian
+            // 3x3 neighborhood values for mean + Sobel + Laplacian + Hessian
             int y_tl = Y[ym * 32 + xm], y_tc = Y[ym * 32 + x], y_tr = Y[ym * 32 + xp];
             int y_ml = Y[y  * 32 + xm],                        y_mr = Y[y  * 32 + xp];
             int y_bl = Y[yp * 32 + xm], y_bc = Y[yp * 32 + x], y_br = Y[yp * 32 + xp];
@@ -134,15 +148,21 @@ inline void encode_vision_ternary(const Image32& img, TernaryMap& out, int num_c
             dst[28] = ternarize(yc - 128, 48);
             dst[29] = ternarize(yc - mean_Y, 16);
 
-            // Saturation & 5x5 local contrast
+            // Saturation & 5x5 local contrast (also compute 5x5 chromatic means if v5)
             dst[30] = ternarize(SAT[idx] - 40, 14);
 
-            int m5 = 0;
+            int m5 = 0, m5_rg = 0, m5_by = 0, m5_gm = 0;
             for (int dy = -2; dy <= 2; ++dy) {
                 int ny = clamp_coord(y + dy);
+                int row_off = ny * 32;
                 for (int dx = -2; dx <= 2; ++dx) {
-                    int nx = clamp_coord(x + dx);
-                    m5 += Y[ny * 32 + nx];
+                    int ni = row_off + clamp_coord(x + dx);
+                    m5 += Y[ni];
+                    if (v5) {
+                        m5_rg += RG[ni];
+                        m5_by += BY[ni];
+                        m5_gm += GM[ni];
+                    }
                 }
             }
             m5 /= 25;
@@ -220,6 +240,72 @@ inline void encode_vision_ternary(const Image32& img, TernaryMap& out, int num_c
                        (Y[ym2 * 32 + xm] + Y[ym2 * 32 + x] + Y[ym2 * 32 + xp]);
             dst[62] = ternarize(g5_x, 36);
             dst[63] = ternarize(g5_y, 36);
+
+            if (!v5) continue;
+
+            // Ch 64..67: Coarse 5x5 diagonal gradients, coarse orientation dominance & magnitude
+            int g5_p45 = (Y[ym2 * 32 + xp] + Y[ym2 * 32 + xp2] + Y[ym * 32 + xp2]) -
+                         (Y[yp  * 32 + xm2] + Y[yp2 * 32 + xm2] + Y[yp2 * 32 + xm]);
+            int g5_m45 = (Y[yp  * 32 + xp2] + Y[yp2 * 32 + xp2] + Y[yp2 * 32 + xp]) -
+                         (Y[ym2 * 32 + xm] + Y[ym2 * 32 + xm2] + Y[ym * 32 + xm2]);
+            dst[64] = ternarize(g5_p45, 36);
+            dst[65] = ternarize(g5_m45, 36);
+            dst[66] = ternarize(iabs(g5_x) - iabs(g5_y), 20);
+            dst[67] = ternarize((iabs(g5_x) + iabs(g5_y)) - 80, 32);
+
+            // Ch 68..71: Second-derivative Hessian ridge/curvature detectors (whiskers, legs, beaks, roof lines!)
+            int d2x = y_ml + y_mr - 2 * yc;
+            int d2y = y_tc + y_bc - 2 * yc;
+            int d2p = y_bl + y_tr - 2 * yc;
+            int d2m = y_tl + y_br - 2 * yc;
+            dst[68] = ternarize(d2x, 10);
+            dst[69] = ternarize(d2y, 10);
+            dst[70] = ternarize(d2p, 12);
+            dst[71] = ternarize(d2m, 12);
+
+            // Ch 72..75: Apex / Ear-Tip & Corner detectors (cat triangular ears vs dog rounded snout/floppy ears!)
+            int apex_up   = (2 * yc + y_bl + y_br) - (2 * y_tc + y_tl + y_tr); // Upward pointed wedge
+            int apex_down = (2 * yc + y_tl + y_tr) - (2 * y_bc + y_bl + y_br); // Downward wedge / snout
+            int corner_e  = (iabs(d2x) + iabs(d2y)) - iabs(d2p - d2m);         // Junction / corner curvature
+            int ring5     = (Y[ym2 * 32 + x] + Y[yp2 * 32 + x] + Y[y * 32 + xm2] + Y[y * 32 + xp2] +
+                             Y[ym2 * 32 + xm2] + Y[ym2 * 32 + xp2] + Y[yp2 * 32 + xm2] + Y[yp2 * 32 + xp2]) >> 3;
+            dst[72] = ternarize(apex_up, 24);
+            dst[73] = ternarize(apex_down, 24);
+            dst[74] = ternarize(corner_e - 16, 12);
+            dst[75] = ternarize(yc - ring5, 10);
+
+            // Ch 76..83: 4-level fine thermometer RGB & Y shading (fur shading, dark noses, bright metal!)
+            dst[76] = ternarize(yc - 64, 16);
+            dst[77] = ternarize(yc - 192, 16);
+            dst[78] = ternarize(R[idx] - 56, 16);
+            dst[79] = ternarize(R[idx] - 200, 16);
+            dst[80] = ternarize(G[idx] - 56, 16);
+            dst[81] = ternarize(G[idx] - 200, 16);
+            dst[82] = ternarize(B[idx] - 56, 16);
+            dst[83] = ternarize(B[idx] - 200, 16);
+
+            // Ch 84..85: High saturation & radius-2 fur/feather roughness
+            dst[84] = ternarize(SAT[idx] - 80, 18);
+            dst[85] = ternarize(rough_r2 - 140, 40);
+
+            // Ch 86..89: 5x5 chromatic center-surround & warm-vs-global-luminance
+            dst[86] = ternarize(RG[idx] - (m5_rg / 25), 8);
+            dst[87] = ternarize(BY[idx] - (m5_by / 25), 14);
+            dst[88] = ternarize(GM[idx] - (m5_gm / 25), 12);
+            dst[89] = ternarize(R[idx] - mean_Y, 20);
+
+            // Ch 90..91: Chromatic edge orientation dominance
+            dst[90] = ternarize(iabs(drg_x) - iabs(drg_y), 8);
+            dst[91] = ternarize(iabs(dby_x) - iabs(dby_y), 12);
+
+            // Ch 92..95: Spatial layout (row3 sky/mid/ground + radial center) + fine part features (dark eye/nose blob + diag/cardinal)!
+            dst[92] = (y < 11) ? -1 : ((y >= 21) ? 1 : 0);       // Top/Mid/Bot vertical layout (sky vs water, ears vs paws!)
+            int dyc = y - 16;
+            int dxc = x - 16;
+            int r2 = dyc * dyc + dxc * dxc;
+            dst[93] = (r2 <= 81) ? 1 : ((r2 >= 180) ? -1 : 0);   // Center foreground vs background border!
+            dst[94] = ternarize((m5 - yc) - 14, 12);             // Dark center blob vs surround (cat pupils, dog nose, bird eye!)
+            dst[95] = ternarize((agp + agm) - (agx + agy), 20);  // Diagonal vs cardinal edge dominance (pointy ears vs boxy trucks!)
         }
     }
 }

@@ -15,37 +15,46 @@ using namespace dttm;
 
 static void print_usage() {
     std::cout << "Usage: dttm [options]\n"
-              << "  --data <dir>         CIFAR-10 binary dir (default: data/cifar-10-batches-bin)\n"
-              << "  --epochs <N>         Training epochs (default: 6)\n"
-              << "  --train-limit <N>    Max training images per epoch (default: 50000)\n"
-              << "  --test-limit <N>     Max test images (default: 10000)\n"
-              << "  --arch <name>        3layer_v4_19k | 3layer_v4 | 2layer_wide_v4 (default: 3layer_v4)\n"
-              << "  --fb <mode>          hybrid | backprop | dtfa | frozen (default: hybrid)\n"
-              << "  --fine-clauses <N>   Fine 16x16 ConvHead clauses\n"
-              << "  --head-clauses <N>   Coarse 8x8 3x3 ConvHead clauses\n"
-              << "  --wide-clauses <N>   Wide 8x8 5x5 ConvHead clauses\n"
-              << "  --flat-clauses <N>   Spatial Pyramid GlobalHead clauses\n"
-              << "  --grade-cap <N>      Graded Kleene Clipped-ReLU strength cap (1..4, default: 4)\n"
-              << "  --s-den <N>          Head specificity denominator S (default: 128)\n"
-              << "  --cutout <N>         Kleene-0 Cutout box size (0=off, default: 6)\n"
-              << "  --jitter <0|1>       Pure-integer brightness/contrast jitter (default: 1)\n"
-              << "  --t-margin <N>       Head T_margin\n"
-              << "  --aug <0|1>          Pure-integer flip+shift augmentation (default: 1)\n"
-              << "  --aug-shift <0..3>   Max shift pixels (default: 3)\n"
-              << "  --tta <1|2|4|6|10>   Test-time symmetric views (default: 2)\n"
-              << "  --save-scores <path> Save exact int32_t test score table for pure-int ensemble\n"
-              << "  --merge-scores <f..> Evaluate pure-integer sum of multiple saved score tables\n"
-              << "  --threads <N>        OpenMP threads (default: 4)\n"
-              << "  --seed <N>           RNG seed (default: 42)\n";
+              << "  --data <dir>          CIFAR-10 binary dir (default: data/cifar-10-batches-bin)\n"
+              << "  --epochs <N>          Training epochs (default: 6)\n"
+              << "  --train-limit <N>     Max training images per epoch (default: 50000)\n"
+              << "  --test-limit <N>      Max test images (default: 10000)\n"
+              << "  --arch <name>         3layer_v5_19k | 3layer_v5 | 2layer_wide_v5 | specialist_v5 (default: 3layer_v5)\n"
+              << "  --fb <mode>           hybrid | backprop | dtfa | frozen (default: hybrid)\n"
+              << "  --l0-ch <N>           Layer 0 ternary channels (48 | 64 | 96)\n"
+              << "  --hires-clauses <N>   Direct 32x32 5x5 s2 HiResHead clauses (0=off)\n"
+              << "  --fine-clauses <N>    Fine 16x16 ConvHead clauses\n"
+              << "  --head-clauses <N>    Coarse 8x8 3x3 ConvHead clauses\n"
+              << "  --wide-clauses <N>    Wide 8x8 5x5 ConvHead clauses\n"
+              << "  --flat-clauses <N>    Spatial Pyramid GlobalHead clauses\n"
+              << "  --drop-den <N>        Native Drop-Clause 1/N (0=off, 4=25% drop, default: 4)\n"
+              << "  --neg-hard <pct>      % of negative updates on hardest_wrong (default: 70)\n"
+              << "  --focus-margin <N>    Hard-margin specialist threshold (0=off)\n"
+              << "  --grade-cap <N>       Graded Kleene Clipped-ReLU strength cap (1..4, default: 4)\n"
+              << "  --s-den <N>           Head specificity denominator S (default: 128)\n"
+              << "  --cutout <N>          Kleene-0 Cutout box size (0=off, default: 6)\n"
+              << "  --jitter <0|1>        Pure-integer brightness/contrast jitter (default: 1)\n"
+              << "  --t-margin <N>        Head T_margin\n"
+              << "  --aug <0|1>           Pure-integer flip+shift augmentation (default: 1)\n"
+              << "  --aug-shift <0..3>    Max shift pixels (default: 3)\n"
+              << "  --tta <1|2|4|6|10|14> Test-time multi-view + zoom views (default: 2)\n"
+              << "  --save-scores <path>  Save exact int32_t test score table for pure-int ensemble\n"
+              << "  --merge-scores <f..>  Evaluate pure-integer sum of multiple saved score tables\n"
+              << "  --threads <N>         OpenMP threads (default: 4)\n"
+              << "  --seed <N>            RNG seed (default: 42)\n";
 }
 
 DTTMConfig build_preset(const std::string& arch) {
     DTTMConfig cfg;
-    cfg.l0_channels = 64;
+    cfg.l0_channels = 96;
     cfg.grade_cap = 4;
     cfg.quad_cap = 6;
     cfg.global_cap = 8;
     cfg.cutout_size = 6;
+    cfg.drop_num = 1;
+    cfg.drop_den = 4; // 25% native Drop-Clause during training!
+    cfg.neg_hard_pct = 70;
+    cfg.focus_margin = 0;
     cfg.head_max_inc = 44;
     cfg.head_spec_num = 127;
     cfg.head_spec_den = 128;
@@ -54,6 +63,9 @@ DTTMConfig build_preset(const std::string& arch) {
     cfg.flat_abs_num = 1;
     cfg.flat_abs_den = 3;
     cfg.dtfa_scale = 2;
+    cfg.use_hires_head = true;
+    cfg.hires_patch = 5;
+    cfg.hires_stride = 2;
     cfg.use_conv_head = true;
     cfg.use_dual_head = true;
     cfg.use_fine_head = true;
@@ -61,13 +73,14 @@ DTTMConfig build_preset(const std::string& arch) {
     cfg.head_patch = 3;
     cfg.head_stride = 1;
 
-    if (arch == "2layer_wide_v4") {
-        // Model B: 64ch L0 + 5x5 Stage-1 wide (64->128->192) + 4-scale Quadrant-Pyramid Graded Heads (28,768 clauses)
-        cfg.fine_head_clauses = 6000;
-        cfg.head_clauses = 9000;
-        cfg.wide_head_clauses = 7000;
-        cfg.flat_head_clauses = 6000;
-        cfg.head_T_margin = 2600;
+    if (arch == "2layer_wide_v5") {
+        // Model B: 96ch L0 + 5x5 Stage-1 wide (96->160->224) + 5-scale 8-bin Drop-Clause Heads (28,768 clauses / 196k features!)
+        cfg.hires_head_clauses = 5000;
+        cfg.fine_head_clauses = 7000;
+        cfg.head_clauses = 7000;
+        cfg.wide_head_clauses = 5000;
+        cfg.flat_head_clauses = 4000;
+        cfg.head_T_margin = 4200;
 
         BlockConfig b1;
         b1.C_out = 64; b1.K_patch = 5; b1.stride = 2; b1.K_clauses = 384;
@@ -82,13 +95,38 @@ DTTMConfig build_preset(const std::string& arch) {
         b2.spec_num = 63; b2.spec_den = 64; b2.abs_num = 1; b2.abs_den = 4;
 
         cfg.blocks = {b1, b2};
-    } else if (arch == "3layer_v4_19k") {
-        // Apples-to-apples 19,024-clause v4 ablation matching v3 clause count!
+    } else if (arch == "specialist_v5") {
+        // Model C: High-Res Part-Heavy + Hard-Margin Focused Specialist (96->160->224, 5x5+5x5 wide, HiRes=7k, Fine=8k, neg_hard=90%!)
+        cfg.hires_head_clauses = 7000;
+        cfg.fine_head_clauses = 8000;
+        cfg.head_clauses = 5000;
+        cfg.wide_head_clauses = 5000;
+        cfg.flat_head_clauses = 3000;
+        cfg.head_T_margin = 4200;
+        cfg.neg_hard_pct = 90;
+        cfg.focus_margin = 4200;
+
+        BlockConfig b1;
+        b1.C_out = 64; b1.K_patch = 5; b1.stride = 2; b1.K_clauses = 384;
+        b1.dense_concat = true; b1.pool_2x2 = false;
+        b1.T_margin = 4; b1.max_inc = 14;
+        b1.spec_num = 63; b1.spec_den = 64; b1.abs_num = 1; b1.abs_den = 4;
+
+        BlockConfig b2;
+        b2.C_out = 64; b2.K_patch = 5; b2.stride = 1; b2.K_clauses = 384;
+        b2.dense_concat = true; b2.pool_2x2 = true;
+        b2.T_margin = 4; b2.max_inc = 14;
+        b2.spec_num = 63; b2.spec_den = 64; b2.abs_num = 1; b2.abs_den = 4;
+
+        cfg.blocks = {b1, b2};
+    } else if (arch == "3layer_v5_19k") {
+        // Apples-to-apples ~19,024-clause v5 ablation vs v4 (50.35%) & v3 (47.85%)!
+        cfg.hires_head_clauses = 3000;
         cfg.fine_head_clauses = 4000;
-        cfg.head_clauses = 6000;
-        cfg.wide_head_clauses = 4000;
-        cfg.flat_head_clauses = 4000;
-        cfg.head_T_margin = 2200;
+        cfg.head_clauses = 4500;
+        cfg.wide_head_clauses = 3500;
+        cfg.flat_head_clauses = 3000;
+        cfg.head_T_margin = 3200;
 
         BlockConfig b1;
         b1.C_out = 32; b1.K_patch = 3; b1.stride = 2; b1.K_clauses = 256;
@@ -110,12 +148,13 @@ DTTMConfig build_preset(const std::string& arch) {
 
         cfg.blocks = {b1, b2, b3};
     } else {
-        // Model A (default: 3layer_v4): 64ch L0 + 3 dense-concat blocks (64->96->160->224) + 29,024 clauses (116k quadrant features!)
-        cfg.fine_head_clauses = 6000;
-        cfg.head_clauses = 9000;
-        cfg.wide_head_clauses = 7000;
-        cfg.flat_head_clauses = 6000;
-        cfg.head_T_margin = 2600;
+        // Model A (default: 3layer_v5): 96ch L0 + 3 dense blocks (96->128->192->256) + 5-scale 8-bin Drop-Clause Heads (29,024 clauses / 196k features!)
+        cfg.hires_head_clauses = 5000;
+        cfg.fine_head_clauses = 7000;
+        cfg.head_clauses = 7000;
+        cfg.wide_head_clauses = 5000;
+        cfg.flat_head_clauses = 4000;
+        cfg.head_T_margin = 4200;
 
         BlockConfig b1;
         b1.C_out = 32; b1.K_patch = 3; b1.stride = 2; b1.K_clauses = 256;
@@ -142,7 +181,7 @@ DTTMConfig build_preset(const std::string& arch) {
 
 int main(int argc, char** argv) {
     std::string data_dir = "data/cifar-10-batches-bin";
-    std::string arch = "3layer_v4";
+    std::string arch = "3layer_v5";
     std::string fb_str = "hybrid";
     std::string load_path = "";
     std::string save_path = "";
@@ -152,10 +191,15 @@ int main(int argc, char** argv) {
     int start_epoch = 1;
     int train_limit = 50000;
     int test_limit = 10000;
+    int l0_ch_override = -1;
+    int hires_clauses_override = -1;
     int fine_clauses_override = -1;
     int head_clauses_override = -1;
     int wide_clauses_override = -1;
     int flat_clauses_override = -1;
+    int drop_den_override = -1;
+    int neg_hard_override = -1;
+    int focus_margin_override = -1;
     int grade_cap_override = -1;
     int s_den_override = -1;
     int cutout_override = -1;
@@ -167,7 +211,7 @@ int main(int argc, char** argv) {
     bool eval_only = false;
     bool joint_refine = false;
     int w_max_lim = 1024;
-    int jt_margin = 6500;
+    int jt_margin = 9500;
     int p_den_base = 2;
     int tta_views = 2;
     int threads = 4;
@@ -191,10 +235,15 @@ int main(int argc, char** argv) {
         else if (arg == "--start-epoch" && i + 1 < argc) start_epoch = std::stoi(argv[++i]);
         else if (arg == "--train-limit" && i + 1 < argc) train_limit = std::stoi(argv[++i]);
         else if (arg == "--test-limit" && i + 1 < argc) test_limit = std::stoi(argv[++i]);
+        else if (arg == "--l0-ch" && i + 1 < argc) l0_ch_override = std::stoi(argv[++i]);
+        else if (arg == "--hires-clauses" && i + 1 < argc) hires_clauses_override = std::stoi(argv[++i]);
         else if (arg == "--fine-clauses" && i + 1 < argc) fine_clauses_override = std::stoi(argv[++i]);
         else if (arg == "--head-clauses" && i + 1 < argc) head_clauses_override = std::stoi(argv[++i]);
         else if (arg == "--wide-clauses" && i + 1 < argc) wide_clauses_override = std::stoi(argv[++i]);
         else if (arg == "--flat-clauses" && i + 1 < argc) flat_clauses_override = std::stoi(argv[++i]);
+        else if (arg == "--drop-den" && i + 1 < argc) drop_den_override = std::stoi(argv[++i]);
+        else if (arg == "--neg-hard" && i + 1 < argc) neg_hard_override = std::stoi(argv[++i]);
+        else if (arg == "--focus-margin" && i + 1 < argc) focus_margin_override = std::stoi(argv[++i]);
         else if (arg == "--grade-cap" && i + 1 < argc) grade_cap_override = std::stoi(argv[++i]);
         else if (arg == "--s-den" && i + 1 < argc) s_den_override = std::stoi(argv[++i]);
         else if (arg == "--cutout" && i + 1 < argc) cutout_override = std::stoi(argv[++i]);
@@ -294,6 +343,11 @@ int main(int argc, char** argv) {
 
     DTTMConfig cfg = build_preset(arch);
     cfg.seed = seed;
+    if (l0_ch_override > 0) cfg.l0_channels = l0_ch_override;
+    if (hires_clauses_override >= 0) {
+        cfg.hires_head_clauses = hires_clauses_override;
+        cfg.use_hires_head = (hires_clauses_override > 0);
+    }
     if (fine_clauses_override > 0) cfg.fine_head_clauses = fine_clauses_override;
     if (head_clauses_override > 0) cfg.head_clauses = head_clauses_override;
     if (wide_clauses_override >= 0) {
@@ -301,6 +355,12 @@ int main(int argc, char** argv) {
         cfg.use_wide_head = (wide_clauses_override > 0);
     }
     if (flat_clauses_override > 0) cfg.flat_head_clauses = flat_clauses_override;
+    if (drop_den_override >= 0) {
+        cfg.drop_den = static_cast<uint32_t>(drop_den_override);
+        cfg.drop_num = (drop_den_override > 1) ? 1U : 0U;
+    }
+    if (neg_hard_override >= 0) cfg.neg_hard_pct = neg_hard_override;
+    if (focus_margin_override >= 0) cfg.focus_margin = focus_margin_override;
     if (grade_cap_override > 0) cfg.grade_cap = grade_cap_override;
     if (s_den_override > 1) {
         cfg.head_spec_den = static_cast<uint32_t>(s_den_override);
@@ -327,24 +387,29 @@ int main(int argc, char** argv) {
 
     int total_clauses = 0;
     for (const auto& cl : model.conv_layers) total_clauses += cl.K_clauses;
+    if (model.has_hires_head) total_clauses += model.hires_head.K;
     if (model.has_fine_head) total_clauses += model.fine_head.K;
     if (cfg.use_conv_head || cfg.use_dual_head) total_clauses += model.conv_head.K;
     if (model.has_wide_head) total_clauses += model.wide_head.K;
     if (!cfg.use_conv_head || cfg.use_dual_head) total_clauses += model.flat_head.K;
 
     int total_head_feats = model.flat_head.K
-        + (model.has_fine_head ? model.fine_head.K * 5 : 0)
-        + ((cfg.use_conv_head || cfg.use_dual_head) ? model.conv_head.K * 5 : 0)
-        + (model.has_wide_head ? model.wide_head.K * 5 : 0);
+        + (model.has_hires_head ? model.hires_head.K * ConvHeadTMLayer::Q_BINS : 0)
+        + (model.has_fine_head ? model.fine_head.K * ConvHeadTMLayer::Q_BINS : 0)
+        + ((cfg.use_conv_head || cfg.use_dual_head) ? model.conv_head.K * ConvHeadTMLayer::Q_BINS : 0)
+        + (model.has_wide_head ? model.wide_head.K * ConvHeadTMLayer::Q_BINS : 0);
 
-    std::cout << "Initialized Deep Ternary TM v4 (AVX2 Graded+Quad+HighS) | arch=" << arch
+    std::cout << "Initialized Deep Ternary TM v5 (AVX2 8-Bin+DropClause+HiRes32) | arch=" << arch
               << " | L0=" << cfg.l0_channels << "ch"
               << " | grade=" << cfg.grade_cap << " S=" << cfg.head_spec_den
+              << " | drop=" << cfg.drop_num << "/" << cfg.drop_den
               << " | cutout=" << cfg.cutout_size
-              << " | conv_blocks=" << cfg.blocks.size()
+              << " | focus=" << cfg.focus_margin
+              << " | blocks=" << cfg.blocks.size()
               << " | head_in=" << model.head_in_H << "x" << model.head_in_W << "x" << model.head_in_C
-              << " | clauses=" << total_clauses << " (quad_feats=" << total_head_feats << ")"
-              << " [fine=" << (model.has_fine_head ? model.fine_head.K : 0)
+              << " | clauses=" << total_clauses << " (feats=" << total_head_feats << ")"
+              << " [hi32=" << (model.has_hires_head ? model.hires_head.K : 0)
+              << "+fine=" << (model.has_fine_head ? model.fine_head.K : 0)
               << "+coarse=" << model.conv_head.K
               << "+wide5x5=" << (model.has_wide_head ? model.wide_head.K : 0)
               << "+pyr=" << model.flat_head.K << "]"
@@ -369,32 +434,33 @@ int main(int argc, char** argv) {
 
     auto run_eval = [&](bool eval_use_swa, int ep_tta,
                         std::array<int, 10>& cls_correct, std::array<int, 10>& cls_total,
-                        int& fine_ok, int& coarse_ok, int& wide_ok, int& flat_ok,
+                        int& hires_ok, int& fine_ok, int& coarse_ok, int& wide_ok, int& flat_ok,
                         LayerStats& l0_stats, std::vector<LayerStats>& conv_stats,
-                        LayerStats& fine_stats, LayerStats& head_stats, LayerStats& wide_stats, LayerStats& flat_stats,
+                        LayerStats& hires_stats, LayerStats& fine_stats, LayerStats& head_stats,
+                        LayerStats& wide_stats, LayerStats& flat_stats,
                         std::vector<int32_t>* all_scores_out = nullptr) -> int {
         int test_correct = 0;
         cls_correct.fill(0);
         cls_total.fill(0);
-        fine_ok = coarse_ok = wide_ok = flat_ok = 0;
+        hires_ok = fine_ok = coarse_ok = wide_ok = flat_ok = 0;
         if (all_scores_out) all_scores_out->assign(static_cast<size_t>(n_test) * 10, 0);
 
         #pragma omp parallel
         {
             int tid = omp_get_thread_num();
-            int local_correct = 0, loc_f = 0, loc_c = 0, loc_w = 0, loc_p = 0;
+            int local_correct = 0, loc_hr = 0, loc_f = 0, loc_c = 0, loc_w = 0, loc_p = 0;
             std::array<int, 10> loc_cc{};
             std::array<int, 10> loc_ct{};
-            LayerStats local_l0, local_fine, local_head, local_wide, local_flat;
+            LayerStats local_l0, local_hr, local_fine, local_head, local_wide, local_flat;
             std::vector<LayerStats> local_conv(cfg.blocks.size());
 
             #pragma omp for schedule(static)
             for (int i = 0; i < n_test; ++i) {
-                int fp = 0, cp = 0, wp = 0, pp = 0;
+                int hrp = 0, fp = 0, cp = 0, wp = 0, pp = 0;
                 std::array<int, 10> sc{};
                 int pred = model.forward_tta(ds.test[i], eval_ws[tid], eval_ws_aux[tid],
                                              eval_use_swa, ep_tta, &fp, &cp, &wp, &pp,
-                                             all_scores_out ? &sc : nullptr);
+                                             all_scores_out ? &sc : nullptr, &hrp);
                 if (all_scores_out) {
                     for (int y = 0; y < 10; ++y) {
                         (*all_scores_out)[static_cast<size_t>(i) * 10 + y] = sc[y];
@@ -403,18 +469,20 @@ int main(int argc, char** argv) {
                 int y = ds.test[i].label;
                 ++loc_ct[y];
                 if (pred == y) { ++local_correct; ++loc_cc[y]; }
+                if (hrp == y) ++loc_hr;
                 if (fp == y) ++loc_f;
                 if (cp == y) ++loc_c;
                 if (wp == y) ++loc_w;
                 if (pp == y) ++loc_p;
                 if (i < 500) {
-                    model.accumulate_stats(eval_ws[tid], local_l0, local_conv, local_fine, local_head, local_wide, local_flat);
+                    model.accumulate_stats(eval_ws[tid], local_l0, local_conv, local_fine, local_head, local_wide, local_flat, &local_hr);
                 }
             }
 
             #pragma omp critical
             {
                 test_correct += local_correct;
+                hires_ok += loc_hr;
                 fine_ok += loc_f;
                 coarse_ok += loc_c;
                 wide_ok += loc_w;
@@ -431,6 +499,7 @@ int main(int argc, char** argv) {
                     conv_stats[l].fires += local_conv[l].fires;
                     conv_stats[l].evals += local_conv[l].evals;
                 }
+                hires_stats.fires += local_hr.fires; hires_stats.evals += local_hr.evals;
                 fine_stats.fires += local_fine.fires; fine_stats.evals += local_fine.evals;
                 head_stats.fires += local_head.fires; head_stats.evals += local_head.evals;
                 wide_stats.fires += local_wide.fires; wide_stats.evals += local_wide.evals;
@@ -452,21 +521,22 @@ int main(int argc, char** argv) {
     if (eval_only) {
         auto t1 = std::chrono::steady_clock::now();
         std::array<int, 10> cc{}, ct{};
-        int fok = 0, cok = 0, wok = 0, pok = 0;
-        LayerStats l0_s, f_s, h_s, w_s, p_s;
+        int hrok = 0, fok = 0, cok = 0, wok = 0, pok = 0;
+        LayerStats l0_s, hr_s, f_s, h_s, w_s, p_s;
         std::vector<LayerStats> c_s(cfg.blocks.size());
         std::vector<int32_t> score_tbl;
-        int ok = run_eval(true, tta_views, cc, ct, fok, cok, wok, pok,
-                          l0_s, c_s, f_s, h_s, w_s, p_s,
+        int ok = run_eval(true, tta_views, cc, ct, hrok, fok, cok, wok, pok,
+                          l0_s, c_s, hr_s, f_s, h_s, w_s, p_s,
                           save_scores_path.empty() ? nullptr : &score_tbl);
         double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         std::cout << "Eval (" << tta_views << "x TTA, SWA) | joint=" << std::fixed << std::setprecision(2)
-                  << (100.0 * ok / n_test) << "% | Fine=" << (100.0 * fok / n_test)
+                  << (100.0 * ok / n_test) << "% | Hi32=" << (100.0 * hrok / n_test)
+                  << "% | Fine=" << (100.0 * fok / n_test)
                   << "% | Coarse=" << (100.0 * cok / n_test)
                   << "% | Wide5x5=" << (100.0 * wok / n_test)
                   << "% | Pyr=" << (100.0 * pok / n_test)
                   << "% | time=" << std::setprecision(1) << sec << "s\n";
-        model.print_diagnostics(l0_s, c_s, f_s, h_s, w_s, p_s);
+        model.print_diagnostics(l0_s, c_s, f_s, h_s, w_s, p_s, &hr_s);
         if (!save_scores_path.empty()) save_score_table(save_scores_path, score_tbl);
         std::cout << "Per-class accuracy:\n";
         for (int y = 0; y < 10; ++y) {
@@ -534,8 +604,10 @@ int main(int argc, char** argv) {
             int done = start + cur_b;
             if (joint_refine && (done % 10000 < batch_sz)) {
                 model.decay_head_weights(128);
+            } else if (!joint_refine && (done % 25000 < batch_sz)) {
+                model.decay_head_weights(256);
             }
-            int swa_step = joint_refine ? 1000 : 2500;
+            int swa_step = joint_refine ? 1000 : 1000;
             if ((ep >= 2 || joint_refine) && (done % swa_step < batch_sz)) {
                 model.accumulate_swa();
             }
@@ -556,14 +628,14 @@ int main(int argc, char** argv) {
 
         std::array<int, 10> cls_correct{};
         std::array<int, 10> cls_total{};
-        int fok = 0, cok = 0, wok = 0, pok = 0;
-        LayerStats l0_stats, fine_stats, head_stats, wide_stats, flat_stats;
+        int hrok = 0, fok = 0, cok = 0, wok = 0, pok = 0;
+        LayerStats l0_stats, hires_stats, fine_stats, head_stats, wide_stats, flat_stats;
         std::vector<LayerStats> conv_stats(cfg.blocks.size());
         std::vector<int32_t> score_tbl;
         bool want_scores = (!save_scores_path.empty() && ep == end_epoch);
 
-        int test_correct = run_eval(eval_use_swa, ep_tta, cls_correct, cls_total, fok, cok, wok, pok,
-                                    l0_stats, conv_stats, fine_stats, head_stats, wide_stats, flat_stats,
+        int test_correct = run_eval(eval_use_swa, ep_tta, cls_correct, cls_total, hrok, fok, cok, wok, pok,
+                                    l0_stats, conv_stats, hires_stats, fine_stats, head_stats, wide_stats, flat_stats,
                                     want_scores ? &score_tbl : nullptr);
 
         auto t2 = std::chrono::steady_clock::now();
@@ -581,12 +653,13 @@ int main(int argc, char** argv) {
         std::cout << "Epoch " << std::setw(2) << ep << "/" << end_epoch
                   << " | train_acc=" << std::fixed << std::setprecision(2) << train_acc << "%"
                   << " | test_acc=" << test_acc << "% (best=" << best_test_acc << "%)"
-                  << " | Fine=" << (100.0 * fok / n_test) << "%"
+                  << " | Hi32=" << (100.0 * hrok / n_test) << "%"
+                  << " Fine=" << (100.0 * fok / n_test) << "%"
                   << " Coarse=" << (100.0 * cok / n_test) << "%"
                   << " Wide5x5=" << (100.0 * wok / n_test) << "%"
                   << " Pyr=" << (100.0 * pok / n_test) << "%"
                   << " | time=" << std::setprecision(1) << train_sec << "s+" << test_sec << "s\n";
-        model.print_diagnostics(l0_stats, conv_stats, fine_stats, head_stats, wide_stats, flat_stats);
+        model.print_diagnostics(l0_stats, conv_stats, fine_stats, head_stats, wide_stats, flat_stats, &hires_stats);
         if (!save_path.empty() && (!joint_refine || improved)) {
             model.save_checkpoint(save_path);
             std::cout << "  [Saved checkpoint -> " << save_path << "]\n";
