@@ -1,0 +1,10 @@
+# Compiled binaries
+/dttm
+/test_y_automaton
+*.o
+
+# CIFAR-10 dataset (downloadable via README instructions)
+data/
+
+# Uncompressed checkpoints (compressed best checkpoints live in checkpoints/*.ckpt.gz)
+*.ckpt
