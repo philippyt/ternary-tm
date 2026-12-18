@@ -239,6 +239,16 @@ struct ViewBranch {
         else if (h == 5 && has_pyr)    pyr_head.update_joint_weights(tl, hw, bws.pyr_c, p_num, p_den, w_max_lim, hrng);
     }
 
+    void tm_refine_head(int h, int y, bool is_pos, const Workspace& bws,
+                        uint32_t p_num, uint32_t p_den, int w_max_lim, FastRNG& hrng) {
+        if (h == 0 && has_hires)       hires_head.update_tm_weights(y, is_pos, bws.hires_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 1 && has_hires2) hires2_head.update_tm_weights(y, is_pos, bws.hires2_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 2 && has_mid)    mid_head.update_tm_weights(y, is_pos, bws.mid_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 3 && has_coarse) coarse_head.update_tm_weights(y, is_pos, bws.coarse_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 4 && has_wide)   wide_head.update_tm_weights(y, is_pos, bws.wide_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 5 && has_pyr)    pyr_head.update_tm_weights(y, is_pos, bws.pyr_c, p_num, p_den, w_max_lim, hrng);
+    }
+
     void accumulate_swa() {
         if (has_hires)  hires_head.accumulate_swa();
         if (has_hires2) hires2_head.accumulate_swa();
@@ -614,6 +624,58 @@ struct UnifiedVisionTM {
                 if (hw[b] < 0) continue;
                 branches[br_i].joint_refine_head(h, imgs[b].label, hw[b], ws_arr[b].br[br_i],
                                                  p_num, eff_dens[b], w_max_lim, hrng);
+            }
+        }
+    }
+
+    // Pure Tsetlin-faithful JR: stochastic ±1 weight steps driven by standard clamped feedback p = (T ∓ v)/(2T)
+    void backward_batch_tm_refine(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng,
+                                  int T_jr, int w_max_lim) {
+        const uint32_t p_den = static_cast<uint32_t>(std::max(2, 2 * T_jr));
+        std::vector<uint32_t> p_pos(bN, 0), p_neg(bN, 0);
+        std::vector<int> neg_cls(bN, 0);
+        const int blim = std::max(cfg.T_margin * 64, T_jr * 8);
+        for (int b = 0; b < bN; ++b) {
+            int tl = imgs[b].label;
+            int vp = std::clamp(ws_arr[b].scores[tl], -T_jr, T_jr);
+            p_pos[b] = static_cast<uint32_t>(T_jr - vp);
+
+            int hardest_w = (tl + 1) % cfg.num_classes;
+            int hardest_s = -2000000000;
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                if (y != tl && ws_arr[b].scores[y] > hardest_s) {
+                    hardest_s = ws_arr[b].scores[y]; hardest_w = y;
+                }
+            }
+            int ny = hardest_w;
+            if (static_cast<int>(rng.bounded(100)) >= cfg.neg_hard_pct) {
+                int r = static_cast<int>(rng.bounded(static_cast<uint32_t>(cfg.num_classes - 1)));
+                ny = (r >= tl) ? (r + 1) : r;
+            }
+            neg_cls[b] = ny;
+            int vn = std::clamp(ws_arr[b].scores[ny], -T_jr, T_jr);
+            p_neg[b] = static_cast<uint32_t>(T_jr + vn);
+
+            if (p_pos[b] > 0 && rng.bernoulli(p_pos[b], p_den)) {
+                joint_bias[tl] = std::clamp(joint_bias[tl] + 1, -blim, blim);
+            }
+            if (p_neg[b] > 0 && rng.bernoulli(p_neg[b], p_den)) {
+                joint_bias[ny] = std::clamp(joint_bias[ny] - 1, -blim, blim);
+            }
+        }
+        const int total_h = static_cast<int>(branches.size()) * 6;
+        std::vector<uint64_t> h_seeds(total_h);
+        for (int h = 0; h < total_h; ++h) h_seeds[h] = rng.next_u64();
+
+        const int nth = std::min(omp_get_max_threads(), total_h);
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nth)
+        for (int hi = 0; hi < total_h; ++hi) {
+            int br_i = hi / 6;
+            int h = hi % 6;
+            FastRNG hrng(h_seeds[hi]);
+            for (int b = 0; b < bN; ++b) {
+                if (p_pos[b] > 0) branches[br_i].tm_refine_head(h, imgs[b].label, true,  ws_arr[b].br[br_i], p_pos[b], p_den, w_max_lim, hrng);
+                if (p_neg[b] > 0) branches[br_i].tm_refine_head(h, neg_cls[b],    false, ws_arr[b].br[br_i], p_neg[b], p_den, w_max_lim, hrng);
             }
         }
     }

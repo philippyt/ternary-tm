@@ -2,6 +2,7 @@
 #include <iostream>
 #include <vector>
 #include "../src/utm_conv_head.hpp"
+#include "../src/utm_layered_model.hpp"
 #include "../src/utm_model.hpp"
 #include "../src/utm_sparse_tm.hpp"
 #include "../src/utm_vision.hpp"
@@ -302,11 +303,75 @@ static void test_sparse_fuzzy_tm_noisy_synthetic() {
     assert(acc >= 95.0);
 }
 
+static void test_layered_whitened_tm() {
+    FastRNG rng(77);
+    std::vector<Image> imgs(40);
+    std::vector<int> idxs(40);
+    for (int i = 0; i < 40; ++i) {
+        idxs[i] = i;
+        imgs[i].H = 32; imgs[i].W = 32; imgs[i].C = 3;
+        imgs[i].label = i % 4;
+        imgs[i].px.resize(3 * 32 * 32);
+        for (int c = 0; c < 3; ++c) {
+            for (int y = 0; y < 32; ++y) {
+                for (int x = 0; x < 32; ++x) {
+                    int base = (imgs[i].label == c) ? 180 : 60;
+                    int pat = ((x / 4 + y / 4 + imgs[i].label) & 1) ? 45 : -45;
+                    int noise = static_cast<int>(rng.bounded(25)) - 12;
+                    imgs[i].at(c, y, x) = static_cast<uint8_t>(std::clamp(base + pat + noise, 0, 255));
+                }
+            }
+        }
+    }
+    LayeredConfig lc;
+    lc.H = 32; lc.W = 32; lc.C = 3; lc.num_classes = 4;
+    lc.l1_p1 = 4; lc.l1_m1 = 32;
+    lc.l1_p2 = 6; lc.l1_m2 = 16;
+    lc.l1_iters = 5000;
+    lc.k_mid = 128; lc.k_d2 = 64; lc.k_k5 = 64; lc.k_wide = 64; lc.k_wide2 = 32; lc.k_pyr = 32;
+    lc.T_margin = 400;
+    lc.seed = 42;
+
+    LayeredVisionTM m1, m2;
+    m1.fit_layer1_and_init(lc, imgs, idxs);
+    m2.fit_layer1_and_init(lc, imgs, idxs);
+    assert(m1.M_tot == 48);
+
+    // Check determinism & balanced {-1, 0, +1} output in Layer-1 pooled map
+    LayeredVisionTM::Workspace ws1, ws2;
+    int p1 = m1.forward(imgs[0], ws1, 0, false);
+    int p2 = m2.forward(imgs[0], ws2, 0, false);
+    assert(p1 == p2 && ws1.scores == ws2.scores);
+    int cnt_pos = 0, cnt_zero = 0, cnt_neg = 0;
+    for (int8_t v : ws1.m1.data) {
+        if (v > 0) ++cnt_pos; else if (v < 0) ++cnt_neg; else ++cnt_zero;
+    }
+    assert(cnt_pos > 0 && cnt_zero > 0 && cnt_neg > 0);
+
+    // Verify 1 TR step + 1 Pure Tsetlin ±1 JR step run cleanly & bit-identically
+    FastRNG r1(99), r2(99);
+    std::vector<LayeredVisionTM::Workspace> bws1(4), bws2(4);
+    for (int b = 0; b < 4; ++b) {
+        m1.forward(imgs[b], bws1[b], 101ULL + b, false);
+        m2.forward(imgs[b], bws2[b], 101ULL + b, false);
+    }
+    m1.backward_batch_tr(imgs.data(), bws1.data(), 4, r1, 2000, 75);
+    m2.backward_batch_tr(imgs.data(), bws2.data(), 4, r2, 2000, 75);
+    m1.backward_batch_tm_jr(imgs.data(), bws1.data(), 4, r1, 2000, 256);
+    m2.backward_batch_tm_jr(imgs.data(), bws2.data(), 4, r2, 2000, 256);
+    m1.accumulate_swa(); m2.accumulate_swa();
+    m1.prepare_swa_weights(); m2.prepare_swa_weights();
+    assert(m1.forward(imgs[5], ws1, 0, true) == m2.forward(imgs[5], ws2, 0, true));
+    assert(ws1.scores == ws2.scores);
+    std::cout << "[PASS] test_layered_whitened_tm (ZCA 4x4+6x6, L1 TA parts, 2x2 ternary pool, L2 CSA + skip, pure Tsetlin ±1 JR bit-exact!)\n";
+}
+
 int main() {
     test_kleene_zero_noop_and_subspace();
     test_vision_gray_and_rgb_and_affine();
     test_avx2_early_exit_bit_exact();
     test_sparse_fuzzy_tm_noisy_synthetic();
+    test_layered_whitened_tm();
     std::cout << "ALL UNIFIED_TM UNIT TESTS PASSED!\n";
     return 0;
 }

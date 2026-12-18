@@ -960,6 +960,31 @@ struct ConvPatchHeadTM {
         }
     }
 
+    // Pure Tsetlin stochastic ±1 weight refinement driven by clamped reward/penalty probability p = (T ∓ v)/(2T)
+    void update_tm_weights(int y, bool is_pos, const ForwardCache& cache,
+                           uint32_t prob_num, uint32_t prob_den,
+                           int w_max_lim, FastRNG& rng) {
+        if (prob_num == 0) return;
+        if (w_max_lim > cur_w_max) cur_w_max = w_max_lim;
+        const bool always_fire = (prob_num >= prob_den);
+        const uint32_t p_thresh = always_fire ? 0xFFFFFFFFU
+                                : static_cast<uint32_t>((static_cast<uint64_t>(prob_num) << 32) / prob_den);
+        if (always_fire || rng.next_u32() < p_thresh) {
+            bias[y] = std::clamp(bias[y] + (is_pos ? 1 : -1), -T_margin * 4, T_margin * 4);
+        }
+        const int delta = is_pos ? 1 : -1;
+        for (int k : cache.active_clauses) {
+            if (!always_fire && rng.next_u32() >= p_thresh) continue;
+            const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+            int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
+            for (int q = 0; q < Q_BINS; ++q) {
+                if (qv[q] == 0) continue;
+                int16_t& w = wb[static_cast<size_t>(q) * C_PAD + y];
+                w = static_cast<int16_t>(std::clamp(static_cast<int>(w) + delta, -w_max_lim, w_max_lim));
+            }
+        }
+    }
+
     void decay_weights(int div) {
         if (div <= 1) return;
         for (int16_t& w : W) {
@@ -1361,6 +1386,24 @@ struct FlatPyrHeadTM {
             int16_t* wr = W.data() + static_cast<size_t>(k) * C_PAD;
             wr[true_label]    = static_cast<int16_t>(std::clamp(static_cast<int>(wr[true_label]) + step, -w_max_lim, w_max_lim));
             wr[hardest_wrong] = static_cast<int16_t>(std::clamp(static_cast<int>(wr[hardest_wrong]) - step, -w_max_lim, w_max_lim));
+        }
+    }
+
+    void update_tm_weights(int y, bool is_pos, const ForwardCache& cache,
+                           uint32_t prob_num, uint32_t prob_den,
+                           int w_max_lim, FastRNG& rng) {
+        if (prob_num == 0) return;
+        const bool always_fire = (prob_num >= prob_den);
+        const uint32_t p_thresh = always_fire ? 0xFFFFFFFFU
+                                : static_cast<uint32_t>((static_cast<uint64_t>(prob_num) << 32) / prob_den);
+        if (always_fire || rng.next_u32() < p_thresh) {
+            bias[y] = std::clamp(bias[y] + (is_pos ? 1 : -1), -T_margin * 4, T_margin * 4);
+        }
+        const int delta = is_pos ? 1 : -1;
+        for (int k : cache.active_clauses) {
+            if (!always_fire && rng.next_u32() >= p_thresh) continue;
+            int16_t& w = W[static_cast<size_t>(k) * C_PAD + y];
+            w = static_cast<int16_t>(std::clamp(static_cast<int>(w) + delta, -w_max_lim, w_max_lim));
         }
     }
 
