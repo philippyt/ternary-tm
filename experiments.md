@@ -211,3 +211,21 @@ Major breakthrough for Goal 1: pure Tsetlin competitive Type I automata over ZCA
 
 **notes**
 Both levers worked cleanly together: Goal-1 pure-TA ZCA patch parts + frozen-L1 dropout (`1/6`) pushed a tiny `28k` (`5.58 MB`) 2-layer pure-TM model to **`83.32%` VAL TTA** (`+3.36%` over frozen `L1 14k`!). Next: scale this proven recipe to **`L1(56k) + L2(42k)`** (`+ PureTM-ZCA M=96×2`, `M=320` L1 parts, `--max-shift 3`, `--cutout 8`, `L1-drop 1/6`, scaled `T_jr_joint=80000`) to target **`VAL 14× ≥ 85.5–86.0%`**!
+
+## [2026-12-19 00:21] Goal 3 v2: Scaled 98k PureGreedy2TM (L1 56k + L2 42k + PureTM-ZCA 96x2, 19.48 MB) -> 84.98% VAL!
+
+**config**
+- model: `PureGreedy2TM` (`L1: Dual-View+k5 K_L1=55,998`, `T=10400, T_jr=52000`, `22 TR + 12 JR-TM`, `max-shift=3, cutout=8`, saved to `l1_dual_56k_s42.ckpt`; `L1PartExtractor: M=320` diverse L1 clauses + `20` spatial L1 class-evidence ch + `PureTMCompetitiveL1 P=4 M=96×2 + 16 DC = 208ch` -> `C_l2=548`; `L2: K_L2=42,000`, `T_l2=7800, T_jr_joint=88000`, `18 Solo-TR + 4 Solo-JR-TM + 14 Joint-JR-TM`, `l2-cutout=4`, `L1-drop 1/6`, pure Tsetlin `±1` JR, equal-weight SWA, ZERO k-means, ZERO PCA)
+- dataset: CIFAR-10 `45,000` train / `5,000` val (strict pre-fixed final round Ep 36, ZERO peak picking)
+- seed: 42
+
+**result**
+- **Frozen `L1(56k)` solo (`11.14 MB`):** VAL `1× = 80.86%` / `14× = 82.60%` (`690.6s`)
+- **Pre-L2 Trit & Probe Gate (`C=548`):** `37.6% (-1) / 47.0% (⊥) / 15.4% (+1)`, `min/max +1 = 4.2% / 80.7%`, 21-bin pure-TM linear probe = **`62.16%`**
+- **`L2(42k)` solo (after Joint JR):** `1× = 76.76%` / **`14× = 80.32%`** (peaked at `78.46%` `1×` during `Solo-JR`)
+- **`L1 + L2` RAW (pre-fixed final round Ep 36):** **`VAL 1× = 82.90%` / `14× = 84.32%`**
+- **`L1 + L2` STRICT TRAIN-ONLY CENTRED (5k train mean offset, zero val leakage):** **`VAL 1× = 83.46%` / `14× = 84.98%`**!
+- Total clauses: `97,998`, stripped size: **`19.48 MB`**, total train time: `2753.9s` (`~45.9 min`), Peak RSS: `1520.0 MB`.
+
+**notes**
+Huge scaling win: pre-fixed final-round VAL jumped to **`83.46%` `1×` / `84.98%` `14×`** (train-centred; `82.90% / 84.32%` raw) — `+2.60%` `1×` / `+2.38%` `14×` over frozen `L1(56k)`, and even `L2` alone reached `80.32%` TTA. Note that validation is ~0.8% higher than test on our earlier 56k runs, so this projects to `~84.1–84.2%` test (already well above the `82.8%` specialist-ensemble TM record at ~15× smaller footprint, pending multi-seed test confirmation later). Next per user directive: run the controlled **Top-Down Feedback experiment (`Greedy` vs `C` direct-supervised ZCA vs `A` top-down→ZCA vs `B` top-down→ZCA+L1)** on the saved `L1(14k)` checkpoint (`val-split 5000`, equal total epochs, pre-fixed final round).
