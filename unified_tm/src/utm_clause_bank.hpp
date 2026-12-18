@@ -171,24 +171,24 @@ struct TernaryClauseBank {
         return static_cast<uint8_t>(g > grade_cap ? grade_cap : g);
     }
 
-    // AVX2 32-Patches-at-a-Time Graded Kleene + 8-Bin Spatial Pyramid Evaluator!
-    // Bins: [0=TL, 1=TR, 2=BL, 3=BR, 4=TopThird, 5=MidThird, 6=BotThird, 7=Global]
+    // AVX2 32-Patches-at-a-Time Graded Kleene + 12-Bin Spatial Pyramid Evaluator!
+    // Bins: [0..3=TL/TR/BL/BR, 4..6=Top/MidY/Bot, 7..9=Left/MidX/Right, 10=Center, 11=Global]
     inline int eval_clause_avx2_quad(int k,
                                      const int8_t* lut,
                                      int stride32,
                                      int n_pos,
-                                     const uint8_t* pos_quad_mask,
+                                     const uint16_t* pos_quad_mask,
                                      int grade_cap,
                                      int quad_cap,
                                      int global_cap,
-                                     uint8_t quad_out[8],
+                                     uint8_t quad_out[12],
                                      uint8_t* out_fire = nullptr,
                                      int* first_fire_pos = nullptr,
                                      int* best_pos_out = nullptr) const {
         const auto& lits = clause_lits[k];
         const int inc = static_cast<int>(lits.size());
         if (inc == 0) {
-            for (int q = 0; q < 8; ++q) quad_out[q] = 1;
+            for (int q = 0; q < 12; ++q) quad_out[q] = 1;
             if (out_fire) std::fill(out_fire, out_fire + n_pos, 1);
             if (first_fire_pos) *first_fire_pos = 0;
             if (best_pos_out) *best_pos_out = 0;
@@ -200,7 +200,7 @@ struct TernaryClauseBank {
         const __m256i v_th = _mm256_set1_epi8(static_cast<char>(th_minus_1));
         const uint32_t* lit_ptr = lits.data();
 
-        int qsum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        int qsum[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         int total_fires = 0;
         int first_p = -1;
         int best_p = 0;
@@ -245,15 +245,19 @@ struct TernaryClauseBank {
                     int p = base + b;
                     int g = static_cast<int>(score_buf[b]) - th + 1;
                     if (g > grade_cap) g = grade_cap;
-                    uint8_t qm = pos_quad_mask[p];
-                    if (qm & 1U)  qsum[0] += g;
-                    if (qm & 2U)  qsum[1] += g;
-                    if (qm & 4U)  qsum[2] += g;
-                    if (qm & 8U)  qsum[3] += g;
-                    if (qm & 16U) qsum[4] += g;
-                    if (qm & 32U) qsum[5] += g;
-                    if (qm & 64U) qsum[6] += g;
-                    qsum[7] += g;
+                    uint16_t qm = pos_quad_mask[p];
+                    if (qm & 1U)    qsum[0] += g;
+                    if (qm & 2U)    qsum[1] += g;
+                    if (qm & 4U)    qsum[2] += g;
+                    if (qm & 8U)    qsum[3] += g;
+                    if (qm & 16U)   qsum[4] += g;
+                    if (qm & 32U)   qsum[5] += g;
+                    if (qm & 64U)   qsum[6] += g;
+                    if (qm & 128U)  qsum[7] += g;
+                    if (qm & 256U)  qsum[8] += g;
+                    if (qm & 512U)  qsum[9] += g;
+                    if (qm & 1024U) qsum[10] += g;
+                    qsum[11] += g;
                 }
             }
 
@@ -268,12 +272,12 @@ struct TernaryClauseBank {
         }
 
         if (total_fires > 0) {
-            for (int q = 0; q < 7; ++q) {
+            for (int q = 0; q < 11; ++q) {
                 quad_out[q] = static_cast<uint8_t>(qsum[q] > quad_cap ? quad_cap : qsum[q]);
             }
-            quad_out[7] = static_cast<uint8_t>(qsum[7] > global_cap ? global_cap : qsum[7]);
+            quad_out[11] = static_cast<uint8_t>(qsum[11] > global_cap ? global_cap : qsum[11]);
         } else {
-            for (int q = 0; q < 8; ++q) quad_out[q] = 0;
+            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
         }
         if (first_fire_pos) *first_fire_pos = first_p;
         if (best_pos_out) *best_pos_out = best_p;

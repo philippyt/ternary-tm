@@ -69,28 +69,32 @@ struct UnifiedVisionTM {
         has_pyr    = (cfg.pyr_clauses > 0);
 
         if (has_hires) {
-            hires_head.init(cfg.num_classes, cfg.hires_clauses, h1, w1, l0_C, 5, 2, rng,
+            // 3x3 dilated-2 (= 5x5 sharp full-res field at 1/3rd the RAM!)
+            hires_head.init(cfg.num_classes, cfg.hires_clauses, h1, w1, l0_C, 3, 2, rng,
                             cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                             cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
+                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
         }
         if (has_mid) {
+            // 3x3 stride 1 on H/2 x W/2 (fine-to-mid parts)
             mid_head.init(cfg.num_classes, cfg.mid_clauses, h2, w2, l0_C, 3, 1, rng,
                           cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                           cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                          cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
+                          cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
         }
         if (has_coarse) {
-            coarse_head.init(cfg.num_classes, cfg.coarse_clauses, h4, w4, l0_C, 3, 1, rng,
+            // 3x3 dilated-2 on H/2 x W/2 (= 10x10 full-image field WITHOUT double-pooling blur, 2.8x smaller RAM than 5x5!)
+            coarse_head.init(cfg.num_classes, cfg.coarse_clauses, h2, w2, l0_C, 3, 1, rng,
                              cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
+                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
         }
         if (has_wide) {
-            wide_head.init(cfg.num_classes, cfg.wide_clauses, h4, w4, l0_C, 5, 1, rng,
+            // 3x3 dilated-2 on H/4 x W/4 (= 20x20 whole-object geometry at 3x3 RAM!)
+            wide_head.init(cfg.num_classes, cfg.wide_clauses, h4, w4, l0_C, 3, 1, rng,
                            cfg.T_margin, 128, cfg.spec_den, std::min(48, cfg.max_inc + 4), 2, 5,
                            cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
+                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
         }
         if (has_pyr) {
             pyr_head.init(cfg.num_classes, cfg.pyr_clauses, l0_C, rng,
@@ -181,13 +185,13 @@ struct UnifiedVisionTM {
 
         if (has_mid || has_coarse || has_wide || has_pyr) {
             ternary_pool_2x2(ws.m1, ws.m2, 1);
-            if (has_mid) mid_head.forward(ws.m2, ws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL) : 0ULL, use_swa);
+            if (has_mid)    mid_head.forward(ws.m2, ws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL) : 0ULL, use_swa);
+            if (has_coarse) coarse_head.forward(ws.m2, ws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL) : 0ULL, use_swa);
         }
-        if (has_coarse || has_wide || has_pyr) {
+        if (has_wide || has_pyr) {
             ternary_pool_2x2(ws.m2, ws.m4, 1);
-            if (has_coarse) coarse_head.forward(ws.m4, ws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL) : 0ULL, use_swa);
-            if (has_wide)   wide_head.forward(ws.m4, ws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL) : 0ULL, use_swa);
-            if (has_pyr)    pyr_head.forward(ws.m4, ws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL) : 0ULL, use_swa);
+            if (has_wide) wide_head.forward(ws.m4, ws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL) : 0ULL, use_swa);
+            if (has_pyr)  pyr_head.forward(ws.m4, ws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL) : 0ULL, use_swa);
         }
 
         ws.scores.resize(cfg.num_classes);

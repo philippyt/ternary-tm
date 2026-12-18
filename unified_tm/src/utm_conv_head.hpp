@@ -29,7 +29,7 @@ inline void compute_loc_tags(int oy, int ox, int oH, int oW, int8_t loc[6]) {
 }
 
 inline void build_halfmajor_avx2_lut(const TernaryMap& in_map,
-                                     int K_patch, int stride,
+                                     int K_patch, int stride, int dilation,
                                      int start_y, int start_x,
                                      int oH, int oW,
                                      std::vector<int8_t>& lut_out,
@@ -42,21 +42,21 @@ inline void build_halfmajor_avx2_lut(const TernaryMap& in_map,
     stride32_out = (n_pos + 31) & ~31;
     lut_out.assign(static_cast<size_t>(2 * D_total) * stride32_out, 0);
 
-    const int half = K_patch / 2;
+    const int half_k = K_patch / 2;
     for (int oy = 0; oy < oH; ++oy) {
         int cy = start_y + oy * stride;
         for (int ox = 0; ox < oW; ++ox) {
             int cx = start_x + ox * stride;
             int p = oy * oW + ox;
             int pix_idx = 0;
-            for (int dy = -half; dy <= half; ++dy) {
-                int y = cy + dy;
+            for (int dy = -half_k; dy <= half_k; ++dy) {
+                int y = cy + dy * dilation;
                 if (y < 0 || y >= in_map.H) {
                     pix_idx += K_patch;
                     continue;
                 }
-                for (int dx = -half; dx <= half; ++dx) {
-                    int x = cx + dx;
+                for (int dx = -half_k; dx <= half_k; ++dx) {
+                    int x = cx + dx * dilation;
                     if (x >= 0 && x < in_map.W) {
                         const int8_t* src = in_map.pixel_ptr(y, x);
                         const int base0 = pix_idx * C_half;
@@ -99,21 +99,21 @@ inline void build_halfmajor_avx2_lut(const TernaryMap& in_map,
     }
 }
 
-inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch,
+inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch, int dilation,
                                        int cy, int cx, int oy, int ox, int oH, int oW,
                                        int8_t* dst) {
-    const int half = K_patch / 2;
+    const int half_k = K_patch / 2;
     const int C = in_map.C;
     const int C_half = C / 2;
     const int H_dim = K_patch * K_patch * C_half;
     std::fill(dst, dst + 2 * H_dim + 6, int8_t{0});
 
     int pix_idx = 0;
-    for (int dy = -half; dy <= half; ++dy) {
-        int y = cy + dy;
+    for (int dy = -half_k; dy <= half_k; ++dy) {
+        int y = cy + dy * dilation;
         if (y < 0 || y >= in_map.H) { pix_idx += K_patch; continue; }
-        for (int dx = -half; dx <= half; ++dx) {
-            int x = cx + dx;
+        for (int dx = -half_k; dx <= half_k; ++dx) {
+            int x = cx + dx * dilation;
             if (x >= 0 && x < in_map.W) {
                 const int8_t* src = in_map.pixel_ptr(y, x);
                 std::copy(src, src + C_half, dst + pix_idx * C_half);
@@ -128,16 +128,16 @@ inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch,
 }
 
 // Unified Multi-Scale Convolutional Patch-TM Head (ANY num_classes: 10 or 100!)
-// Features: Internal Subspace Routing (30% Shape / 30% Tone-Color / 40% Joint),
-//           8-Bin Spatial Pyramid, Native Drop-Clause, AVX2 Graded Kleene, Integer SWA.
+// Features: Dilated Receptive Fields (dilation=1,2), Internal Subspace Routing (30% Shape /
+//           30% Tone-Color / 40% Joint), 12-Bin Spatial Pyramid, Native Drop-Clause, AVX2 Graded Kleene.
 struct ConvPatchHeadTM {
-    static constexpr int Q_BINS = 8; // TL, TR, BL, BR, Top, Mid, Bot, Global
+    static constexpr int Q_BINS = 12; // 4 Quads + 3 Y-strips + 3 X-strips + Center + Global
 
     int num_classes = 10;
-    int C_PAD = 16; // ((num_classes + 15) & ~15)
+    int C_PAD = 16;
     int K = 0;
     int H_in = 0, W_in = 0, C_in = 0;
-    int K_patch = 3, stride = 1;
+    int K_patch = 3, stride = 1, dilation = 1;
     int D_total = 0;
 
     int T_margin = 3000;
@@ -159,7 +159,7 @@ struct ConvPatchHeadTM {
     std::vector<int> owner_class;
     std::vector<int8_t> owner_pol;
     std::vector<std::vector<int>> class_clauses;
-    std::vector<uint8_t> pos_quad_mask;
+    std::vector<uint16_t> pos_quad_mask;
 
     void init(int n_cls, int num_clauses, int h_in, int w_in, int c_in,
               int k_patch, int strd, FastRNG& rng,
@@ -168,12 +168,12 @@ struct ConvPatchHeadTM {
               int abs_num = 1, int abs_den = 2,
               int gr_cap = 4, int q_cap = 6, int g_cap = 8,
               uint32_t d_num = 1, uint32_t d_den = 4, int nh_pct = 75,
-              bool use_subspace_routing = true) {
+              bool use_subspace_routing = true, int dil = 1) {
         num_classes = n_cls;
         C_PAD = (n_cls + 15) & ~15;
         K = num_clauses;
         H_in = h_in; W_in = w_in; C_in = c_in;
-        K_patch = k_patch; stride = strd;
+        K_patch = k_patch; stride = strd; dilation = std::max(1, dil);
         const int C_half = c_in / 2;
         const int H_dim = k_patch * k_patch * C_half;
         D_total = 2 * H_dim + 6;
@@ -184,7 +184,6 @@ struct ConvPatchHeadTM {
         drop_num = d_num; drop_den = d_den;
         neg_hard_pct = nh_pct;
 
-        // Assign contiguous multi-modal subspaces: 30% Half0 (Shape), 30% Half1 (Tone/Color), 40% Joint!
         std::vector<int> sub_off(K, 0), sub_len(K, D_total);
         if (use_subspace_routing && C_half > 0) {
             for (int k = 0; k < K; ++k) {
@@ -219,32 +218,37 @@ struct ConvPatchHeadTM {
             owner_class[k] = y;
             owner_pol[k] = pol;
             class_clauses[y].push_back(k);
-            for (int q = 0; q < 7; ++q) {
+            for (int q = 0; q < Q_BINS - 1; ++q) {
                 W[(static_cast<size_t>(k) * Q_BINS + q) * C_PAD + y] = static_cast<int16_t>(pol * 2);
             }
-            W[(static_cast<size_t>(k) * Q_BINS + 7) * C_PAD + y] = static_cast<int16_t>(pol * 3);
+            W[(static_cast<size_t>(k) * Q_BINS + (Q_BINS - 1)) * C_PAD + y] = static_cast<int16_t>(pol * 3);
         }
 
-        const int half = K_patch / 2;
-        const int sy = (H_in >= K_patch) ? half : 0;
-        const int sx = (W_in >= K_patch) ? half : 0;
-        const int ey = (H_in >= K_patch) ? (H_in - half) : H_in;
-        const int ex = (W_in >= K_patch) ? (W_in - half) : W_in;
+        const int eff_span = (K_patch - 1) * dilation + 1;
+        const int half = eff_span / 2;
+        const int sy = (H_in >= eff_span) ? half : 0;
+        const int sx = (W_in >= eff_span) ? half : 0;
+        const int ey = (H_in >= eff_span) ? (H_in - half) : H_in;
+        const int ex = (W_in >= eff_span) ? (W_in - half) : W_in;
         int oH = (ey - sy + stride - 1) / stride;
         int oW = (ex - sx + stride - 1) / stride;
         pos_quad_mask.assign(static_cast<size_t>(oH) * oW, 0);
         for (int oy = 0; oy < oH; ++oy) {
             bool top = (oy * 2 <= oH - 1), bot = (oy * 2 >= oH - 1);
-            int third = (oy * 3) / std::max(1, oH);
-            if (third > 2) third = 2;
+            int y3 = std::min(2, (oy * 3) / std::max(1, oH));
+            bool cy_mid = (oy >= oH / 4 && oy < oH - oH / 4);
             for (int ox = 0; ox < oW; ++ox) {
                 bool left = (ox * 2 <= oW - 1), right = (ox * 2 >= oW - 1);
-                uint8_t qm = 0;
+                int x3 = std::min(2, (ox * 3) / std::max(1, oW));
+                bool cx_mid = (ox >= oW / 4 && ox < oW - oW / 4);
+                uint16_t qm = 0;
                 if (top && left)  qm |= 1U;
                 if (top && right) qm |= 2U;
                 if (bot && left)  qm |= 4U;
                 if (bot && right) qm |= 8U;
-                qm |= static_cast<uint8_t>(16U << third);
+                qm |= static_cast<uint16_t>(16U << y3);
+                qm |= static_cast<uint16_t>(128U << x3);
+                if (cy_mid && cx_mid) qm |= 1024U;
                 pos_quad_mask[oy * oW + ox] = qm;
             }
         }
@@ -275,18 +279,19 @@ struct ConvPatchHeadTM {
     };
 
     int forward(const TernaryMap& in_map, ForwardCache& cache, uint64_t sample_seed = 0, bool use_swa = false) const {
-        const int half = K_patch / 2;
-        const int sy = (in_map.H >= K_patch) ? half : 0;
-        const int sx = (in_map.W >= K_patch) ? half : 0;
-        const int ey = (in_map.H >= K_patch) ? (in_map.H - half) : in_map.H;
-        const int ex = (in_map.W >= K_patch) ? (in_map.W - half) : in_map.W;
+        const int eff_span = (K_patch - 1) * dilation + 1;
+        const int half = eff_span / 2;
+        const int sy = (in_map.H >= eff_span) ? half : 0;
+        const int sx = (in_map.W >= eff_span) ? half : 0;
+        const int ey = (in_map.H >= eff_span) ? (in_map.H - half) : in_map.H;
+        const int ex = (in_map.W >= eff_span) ? (in_map.W - half) : in_map.W;
         const int oH = (ey - sy + stride - 1) / stride;
         const int oW = (ex - sx + stride - 1) / stride;
         const int n_pos = oH * oW;
         const bool is_train = (sample_seed != 0);
 
         cache.oH = oH; cache.oW = oW; cache.n_pos = n_pos;
-        build_halfmajor_avx2_lut(in_map, K_patch, stride, sy, sx, oH, oW, cache.lut, cache.stride32);
+        build_halfmajor_avx2_lut(in_map, K_patch, stride, dilation, sy, sx, oH, oW, cache.lut, cache.stride32);
 
         if (is_train) {
             cache.patch_i8.resize(static_cast<size_t>(n_pos) * D_total);
@@ -295,7 +300,7 @@ struct ConvPatchHeadTM {
                 for (int ox = 0; ox < oW; ++ox) {
                     int cx = sx + ox * stride;
                     int p = oy * oW + ox;
-                    extract_halfmajor_patch_i8(in_map, K_patch, cy, cx, oy, ox, oH, oW,
+                    extract_halfmajor_patch_i8(in_map, K_patch, dilation, cy, cx, oy, ox, oH, oW,
                                                cache.patch_i8.data() + static_cast<size_t>(p) * D_total);
                 }
             }
@@ -311,7 +316,7 @@ struct ConvPatchHeadTM {
         FastRNG local_rng(sample_seed ? sample_seed : 1ULL);
         std::vector<uint8_t> fire_buf;
         if (is_train) fire_buf.resize(n_pos);
-        const uint8_t* qm_ptr = pos_quad_mask.data();
+        const uint16_t* qm_ptr = pos_quad_mask.data();
 
         for (int k = 0; k < K; ++k) {
             if (do_drop && drop_clause_skip(sample_seed, k, drop_num, drop_den)) {
@@ -497,8 +502,8 @@ struct ConvPatchHeadTM {
                 std::fill(wmut, wmut + static_cast<size_t>(Q_BINS) * C_PAD, int16_t{0});
                 int y = owner_class[k];
                 int8_t pol = owner_pol[k];
-                for (int q = 0; q < 7; ++q) wmut[static_cast<size_t>(q) * C_PAD + y] = static_cast<int16_t>(pol * 2);
-                wmut[7 * C_PAD + y] = static_cast<int16_t>(pol * 3);
+                for (int q = 0; q < Q_BINS - 1; ++q) wmut[static_cast<size_t>(q) * C_PAD + y] = static_cast<int16_t>(pol * 2);
+                wmut[static_cast<size_t>(Q_BINS - 1) * C_PAD + y] = static_cast<int16_t>(pol * 3);
                 ++rec;
             }
         }
