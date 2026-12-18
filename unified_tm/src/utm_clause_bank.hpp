@@ -389,6 +389,66 @@ struct TernaryClauseBank {
                                        quad_out, fire_masks32_out, first_fire_g);
     }
 
+    // Extract 256-position spatial Kleene masks for greedy Layer-1 -> Layer-2 part maps:
+    //   pos_out: bit g set iff score(g) >= th        (+1 strong local part match)
+    //   ge_lo_out: bit g set iff score(g) >= th-band (0 Kleene unknown if in ge_lo & ~pos; -1 absent if ~ge_lo)
+    inline void eval_clause_csa_trit_masks(int k,
+                                           const uint64_t* bit_pair,
+                                           const uint64_t valid_masks64[4],
+                                           int unk_band,
+                                           uint64_t pos_out[4],
+                                           uint64_t ge_lo_out[4]) const {
+        const uint16_t* lits = clause_lits_ptr(k);
+        const int inc = static_cast<int>(inc_count[k]);
+        if (inc == 0) {
+            for (int w = 0; w < 4; ++w) { pos_out[w] = valid_masks64[w]; ge_lo_out[w] = valid_masks64[w]; }
+            return;
+        }
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i ones = _mm256_cmpeq_epi32(zero, zero);
+        __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, b4 = zero, b5 = zero, b6 = zero, b7 = zero;
+        const bool need_8bit = (inc > 42);
+        for (int i = 0; i < inc; ++i) {
+            const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
+            __m256i m = _mm256_loadu_si256(p0);
+            __m256i n = _mm256_loadu_si256(p0 + 1);
+            __m256i c1 = _mm256_and_si256(b0, m); b0 = _mm256_xor_si256(b0, m);
+            __m256i c2; csa256(b1, c2, b1, n, c1);
+            __m256i k2 = _mm256_and_si256(b2, c2); b2 = _mm256_xor_si256(b2, c2);
+            __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
+            __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
+            __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+            if (!need_8bit) {
+                b6 = _mm256_xor_si256(b6, k5);
+            } else {
+                __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5);
+                b7 = _mm256_xor_si256(b7, k6);
+            }
+        }
+        auto cmp_ge = [&](int thresh_s) -> __m256i {
+            if (thresh_s <= 0) return ones;
+            const int Kadd = (need_8bit ? 256 : 128) - thresh_s;
+            if (Kadd <= 0) return zero;
+            __m256i cy = zero;
+            __m256i t0 = b0, t1 = b1, t2 = b2, t3 = b3, t4 = b4, t5 = b5, t6 = b6, t7 = b7;
+            auto step = [&](__m256i b, int kbit) {
+                cy = kbit ? _mm256_or_si256(b, cy) : _mm256_and_si256(b, cy);
+            };
+            step(t0, (Kadd >> 0) & 1); step(t1, (Kadd >> 1) & 1);
+            step(t2, (Kadd >> 2) & 1); step(t3, (Kadd >> 3) & 1);
+            step(t4, (Kadd >> 4) & 1); step(t5, (Kadd >> 5) & 1);
+            step(t6, (Kadd >> 6) & 1);
+            if (need_8bit) step(t7, (Kadd >> 7) & 1);
+            return cy;
+        };
+        const int th = kleene_threshold(inc);
+        const int th_s = th + 2 * inc;
+        const int lo_s = std::max(1, th_s - std::max(1, unk_band));
+        const __m256i v_valid = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(valid_masks64));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(pos_out),   _mm256_and_si256(cmp_ge(th_s), v_valid));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(ge_lo_out), _mm256_and_si256(cmp_ge(lo_s), v_valid));
+    }
+
     // Scalar reference for Two-Stage Bounded-Mismatch Graded Kleene (M_MAX in 0..3):
     //   - Patch fires iff mismatches <= max_mis AND exact Kleene score (mat - 2*mis) >= kleene_threshold(inc).
     //   - Grade = min(grade_cap, (score - th) + 1).

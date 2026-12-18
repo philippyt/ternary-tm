@@ -2,6 +2,7 @@
 #include <iostream>
 #include <vector>
 #include "../src/utm_conv_head.hpp"
+#include "../src/utm_greedy2.hpp"
 #include "../src/utm_layered_model.hpp"
 #include "../src/utm_model.hpp"
 #include "../src/utm_sparse_tm.hpp"
@@ -364,6 +365,62 @@ static void test_layered_whitened_tm() {
     assert(m1.forward(imgs[5], ws1, 0, true) == m2.forward(imgs[5], ws2, 0, true));
     assert(ws1.scores == ws2.scores);
     std::cout << "[PASS] test_layered_whitened_tm (ZCA 4x4+6x6, L1 TA parts, 2x2 ternary pool, L2 CSA + skip, pure Tsetlin ±1 JR bit-exact!)\n";
+
+    // Also test Greedy2LayerTM (WhitenedDenseEncoder + Kleene 2x2 OR-pool + Greedy L1->L2 spatial part extraction)
+    Greedy2Config gc;
+    gc.H = 32; gc.W = 32; gc.C = 3; gc.num_classes = 4;
+    gc.nf3 = 12; gc.nf5 = 12; gc.l1_clauses = 280; gc.l1_T = 400;
+    gc.l2_parts = 32; gc.l2_clauses = 280; gc.l2_T = 400; gc.seed = 42;
+    Greedy2LayerTM g1, g2;
+    g1.init_l1(gc, imgs, idxs);
+    g2.init_l1(gc, imgs, idxs);
+    // Populate some L1 clauses so L1->L2 part extraction & eval_clause_csa_trit_masks are actually exercised!
+    FastRNG lrng(55);
+    for (int k = 0; k < g1.l1_hires.K; ++k) {
+        int len = g1.l1_hires.bank.sub_len[k];
+        for (int i = 0; i < 12; ++i) {
+            int j = static_cast<int>(lrng.bounded(static_cast<uint32_t>(len)));
+            int8_t s = (lrng.next_u32() & 1U) ? int8_t{20} : int8_t{-20};
+            g1.l1_hires.bank.set_state_local(k, j, s);
+            g2.l1_hires.bank.set_state_local(k, j, s);
+        }
+    }
+    Greedy2LayerTM::Workspace gw1, gw2;
+    assert(g1.forward_l1(imgs[0], gw1, 0, false) == g2.forward_l1(imgs[0], gw2, 0, false));
+    assert(gw1.l1_scores == gw2.l1_scores);
+    g1.freeze_l1_and_init_l2();
+    g2.freeze_l1_and_init_l2();
+    assert(g1.part_refs.size() == 32);
+    assert(g1.forward_full(imgs[1], gw1, 0, false) == g2.forward_full(imgs[1], gw2, 0, false));
+    assert(gw1.total_scores == gw2.total_scores);
+    // Verify eval_clause_csa_trit_masks matches exact scalar Kleene score bit-for-bit!
+    {
+        int k = g1.part_refs[0].clause_k;
+        uint64_t pm[4], lm[4];
+        g1.l1_hires.bank.eval_clause_csa_trit_masks(k, gw1.h1_c.bit_pair.data(), g1.l1_hires.valid_masks64, 3, pm, lm);
+        int inc = g1.l1_hires.bank.inc_count[k];
+        int th = g1.l1_hires.bank.kleene_threshold(inc);
+        std::vector<int8_t> pv(g1.l1_hires.D_total);
+        for (int oy = 0; oy < g1.l1_hires.oH; ++oy) {
+            for (int ox = 0; ox < g1.l1_hires.oW; ++ox) {
+                int g = oy * g1.l1_hires.sW + ox;
+                extract_halfmajor_patch_i8(gw1.m1, 3, 1, g1.l1_hires.sy + oy * 2, g1.l1_hires.sx + ox * 2,
+                                           oy, ox, g1.l1_hires.oH, g1.l1_hires.oW, pv.data());
+                int sc = 0;
+                const uint16_t* lits = g1.l1_hires.bank.clause_lits_ptr(k);
+                for (int i = 0; i < inc; ++i) {
+                    int8_t zv = pv[lits[i] >> 1];
+                    if (zv != 0) sc += (((lits[i] & 1U) ? (zv < 0) : (zv > 0)) ? 1 : -2);
+                }
+                bool exp_pos = (sc >= th);
+                bool exp_lo  = (sc >= th - 3);
+                bool got_pos = ((pm[g >> 6] >> (g & 63)) & 1ULL) != 0;
+                bool got_lo  = ((lm[g >> 6] >> (g & 63)) & 1ULL) != 0;
+                assert(exp_pos == got_pos && exp_lo == got_lo);
+            }
+        }
+    }
+    std::cout << "[PASS] test_greedy2_whitened_tm (WhitenedDense 64ch + Kleene OR-pool + L1->L2 trit maps 100% bit-exact!)\n";
 }
 
 int main() {

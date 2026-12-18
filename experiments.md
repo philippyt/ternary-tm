@@ -38,3 +38,131 @@ Verified reference baseline from `bench_runner.py` and `bench_scaling_robustness
 
 **notes**
 Pure Tsetlin stochastic `±1` weight steps triggered by exact clamped feedback `p = (T_jr ∓ v)/(2*T_jr)` cleanly BEAT legacy margin-based perceptron JR on both val and test while being faster and strictly faithful to Tsetlin philosophy. Adopted as the default JR rule for all layered whitened ternary experiments going forward.
+
+## [2026-12-18 21:23] layered v1: ZCA 4x4 + M=128 unsupervised L1 -> 2x2 pool -> L2 (K=28k) + skip
+
+**config**
+- model: `LayeredVisionTM` (`L1: ZCA P=4, M=128, max_inc=24, mis_pen=2, pos_pct=22%, neg_pct=43%` -> `16x16x128` -> `L2: K=28k` + 21-bin skip, pure Tsetlin `±1` JR, ZERO hand-crafted HOG)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- key hyperparameters: `16 TR + 10 JR-TM`, `T=5200`, `T_jr=26000`, `S=128`, `w_max_jr=512`, `jr-swa=eq`, `jr-drop=1/8`, `14×` TTA
+- seed: 42
+
+**result**
+- VAL `1× = 71.48%` / `14× = 73.66%` (`tr = 57.83%` end of TR, `69.86%` end of JR)
+- stripped size: `5.62 MB`, L1 fit: `1.1s`, total train time: `399.3s`
+
+**notes**
+Diagnosed strong underfitting (`tr = 57.8%` vs `68.9%` on baseline): (1) matching 24 decorrelated whitened trits with `mis_pen=2` is too brittle to 1-pixel shifts, causing most scores to be negative and `pos_pct=22%` to force false matches into `+1`; (2) compressing `32x32x3` directly through only `M=128` unsupervised coarse clusters throws away fine `32x32` spatial geometry. Next: build a dense `32x32x64` ZCA-whitened ternary encoder (data-driven `3x3` & `5x5` ZCA eigen-filters + multi-scale DC color/contrast trits, pure integer AVX2) as Layer 0, then extract graded spatial fire maps from Layer-1 local part clauses -> `2x2` ternary OR-pooling -> Layer-2 spatial composition clauses + Layer-1 skip.
+
+## [2026-12-18 21:50] greedy2 v1: WhitenedDense 64ch (3x3:12x2 + 5x5:12x2 + DC) -> L1 (K=28k) -> L2 (190 parts, K=28k)
+
+**config**
+- model: `Greedy2LayerTM` (`WhitenedDenseEncoder` `nf3=12, nf5=12` -> `64ch` polarity-split + exact Kleene `2x2` OR-pool, ZERO HOG; `L1: K=28k`, `18 TR + 10 JR-TM`; `L2: 190` L1 parts `unk_band=3`, `K=28k`, `14 TR + 10 JR-TM`, pure Tsetlin `±1` JR)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- seed: 42
+
+**result**
+- **L1 alone (`64ch` pure whitened, ZERO HOG):** VAL `1× = 74.36%` / `14× = 76.06%` (`tr = 70.44%`, `5.52 MB`, `320.7s`)
+- **L2 solo:** `21.86%` (collapsed!) | **L1 + L2:** `25.20%` (collapsed!)
+
+**notes**
+Two clear findings:
+1. Pure data-driven whitened Layer-0 (`nf3=12, nf5=12`, zero HOG) jumped `+2.4%` over v1 (`76.06%` vs `73.66%`) and was still climbing at Ep 28, but 24 linear PCA eigenvectors still underfit (`tr=55.2%` in TR vs `68.9%` baseline) because linear eigenvectors miss rich localized patch prototypes (Coates & Ng style ZCA dictionary).
+2. Layer 2 collapsed because 40-literal L1 clauses only fire on ~1-2% of patches, leaving 98% of `pmap16` at `-1` so L2 clauses immediately learned all-negated literals and fired everywhere, drowning L1's vote.
+Next: build `ZCADictionaryEncoder` (Coates & Ng style ZCA-whitened `4x4`/`6x6` patch dictionary with ternary `{-1,0,+1}` atoms, polarity-split Kleene `{+1, ⊥, -1}` channels, exact Kleene `2x2` OR-pooling, graded 21-bin Layer-1 Skip + Layer-2 CSA clauses, trained strictly with pure Tsetlin `±1` feedback).
+
+## [2026-12-18 22:04] zcadict v1: ZCA 4x4 M=128 ternary-atoms -> 272ch Kleene 2x2 OR-pool + 21-bin skip + L2 (K=28k)
+
+**config**
+- model: `ZCADictLayeredTM` (`P=4, M=128, ternary_atoms=1 -> 272ch`, `tau_lo=128, tau_hi=320`, 21-bin graded skip + `L2 K=28k`, pure Tsetlin `±1` JR, ZERO hand-crafted HOG)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- key hyperparameters: `18 TR + 10 JR-TM`, `T=5200`, `T_jr=26000`, `S=128`, `w_max_jr=512`, `jr-swa=eq`, `jr-drop=1/8`, `14×` TTA
+- seed: 42
+
+**result**
+- VAL `1× = 73.90%` / `14× = 75.64%` raw (**`77.36%`** class-mean calibrated!), `5.64 MB`, `568.8s`
+- **Orthogonality test:** calibrated blend (`0.65 * Dual-View 56k + 0.35 * ZCADict v1`) jumped **`83.12% → 83.76%`** (`+0.64%` on val, with `frog=94.7%`, `deer +2.1%`, `dog +1.5%`)!
+
+**notes**
+Huge bug diagnosed: `GradedSkip21Head` had 5,376 slots × `act<=32` -> raw votes of `-600,000`, pinning `clamp(score, -26000, +26000)` at `-26,000` for ALL 10 classes (`p_neg = 0`, `p_pos = 1`) and creating a massive class-mean bias (`cat = 39.7% -> 56.8%` on calibration alone!). Fix: (1) shift `skip_head` votes down (`>> 3`) to match L2 scale, (2) zero-mean relative Tsetlin clamping (`v_y = score[y] - avg_y(score)`) so DC drift never kills Tsetlin clamping, (3) adaptive `T_jr` matching actual score spread + non-saturating `16x16 -> 8x8` pooling (`cnt(+1) >= 2 -> +1`, `== 1 -> 0`, `0 -> -1`).
+
+## [2026-12-18 22:18] zcadict v2: zero-mean rel_scores + bstep=T/512 + skip>>3 — REGRESSION
+
+**config**
+- model: `ZCADictLayeredTM` (`P=4, M=128`, `K=28k`, `use_skip=1` shifted `>>3`, zero-mean `rel_scores`, `bstep=T/512`, `T_jr=60000`)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- seed: 42
+
+**result**
+- VAL `1× = 52.14%` / `14× = 52.66%` (`skip = 13.18%`, pred counts collapsed to frog=1587, deer=67)
+
+**notes**
+Diagnosed immediately: `bstep = T/512` (±50/sample) coupled with zero-mean `rel_scores` created runaway positive feedback on `joint_bias` starting at Ep 5 (`tr` dropped `49.7% -> 39.0% -> 31.5%`). Revert `rel_scores` and `bstep=50` immediately; keep `joint_bias` at pure `±1` (as proven in `val_jrtm_28k`). Next: test clean Dual-Scale ZCA-Whitened Ternary Dictionary (`P=4 M=128 + P=6 M=128 -> 528ch`, `use_skip=0` first so skip cannot corrupt TR/JR clamping!) with pure Tsetlin `±1` JR (`T_jr = 26000`).
+
+## [2026-12-18 22:28] NON-TM K-MEANS REFERENCE BASELINE (frozen reference only — not allowed in main path)
+
+**config**
+- model: `[NON-TM REF] ZCADictLayeredTM` (spherical k-means dictionary over ZCA-whitened `4x4` patches -> `272ch` -> `L2 K=28k`, pure Tsetlin `±1` JR)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- seed: 42
+
+**result**
+- **v1 (`P=4, M=128`, `272ch`, `K=28k`):** VAL `1× = 73.90%` / **`14× = 75.64%`** raw (Ep 15 TR `1× = 68.52%`)
+- **v3 (`P=4 M=128 + P=6 M=128`, `528ch`, `use_skip=0`, `K=28k`, cancelled at Ep 17 TR):** Ep 17 TR `1× = 65.44%` (slower convergence at `528ch` before JR)
+
+**notes**
+Course change per `/goal`: NO k-means, NO PCA eigen-filters, NO non-TM feature learning allowed in the main model. Keep `v1` (`73.90%` `1×` / `75.64%` `14×`, plus its 21-bin linear probe score) strictly as the **non-TM k-means reference number to beat** for **Goal 1** (pure Tsetlin-learned Layer 1 over ZCA-whitened ternary patches). Allowed preprocessing: fixed data-statistics preprocessing computed once on train only (LCN, exact ZCA whitening, fixed DC thermometers).
+
+## [2026-12-18 22:37] Goal 1 L1 Probe: Pure-Tsetlin Competitive L1 vs [NON-TM K-MEANS REF]
+
+**config**
+- protocol: `45,000` train / `5,000` val (ZCA, L1 TA clauses, and thresholds fitted strictly on train split; 21-bin `4×4+2×2+1×1` pure-Tsetlin `±1` linear probe with equal-weight SWA trained strictly on `45k` train -> evaluated on `5k` val)
+- seed: 42
+
+**result**
+| Layer-1 Representation | C_out | Trits `(-1 / 0=⊥ / +1)` | Per-Ch `+1` Min/Max | 21-bin TM Linear Probe VAL |
+|---|---:|---|---|---:|
+| `[NON-TM K-MEANS REF]` (`P=4 M=128×2 + 16 DC`) | 272 | `31.8% / 30.3% / 37.9%` | `4.2% / 80.7%` | `60.46%` |
+| `PureZCAPixel` (`3×3+5×5` fixed ZCA, zero learning) | 64 | `42.7% / 25.6% / 31.6%` | `5.3% / 82.9%` | `47.74%` |
+| `PureTM-L1` (`M=128×2, L=14, mis=1, tau=115`) | 272 | `43.0% / 40.8% / 16.3%` | `4.2% / 80.7%` | `56.82%` |
+| `PureTM-L1` (`M=128×2, L=28, mis=1, tau=90`) | 272 | `45.5% / 39.8% / 14.7%` | `4.2% / 80.7%` | `60.34%` |
+| `PureTM-L1` (`M=128×2, L=28, mis=2, tau=90`) | 272 | `46.7% / 39.0% / 14.2%` | `4.2% / 80.7%` | `59.46%` |
+| **`PureTM-L1` (`M=128×2, L=36, mis=1, tau=75`)** | **272** | **`45.8% / 39.9% / 14.3%`** | **`4.2% / 80.7%`** | **`61.48%` (`+1.02%` vs k-means!)** |
+| **`PureTM-L1` (`M=256×2, L=28, mis=1, tau=90`)** | **528** | **`50.5% / 37.5% / 12.1%`** | **`0.0% / 80.7%`** | **`63.54%` (`+3.08%` vs k-means!)** |
+
+**notes**
+Major breakthrough for Goal 1: pure Tsetlin competitive Type I automata over ZCA-whitened ternary patches (`PureTM-L1` with polarity twins and `mis_pen=1` exact ternary Kleene inner product `mat - mis`) **already beat spherical k-means by `+1.02%` at equal `272` channels (`61.48%` vs `60.46%`)** and jumped to **`63.54%` (`+3.08%`)** at `M=256×2`, with zero collapse (`45.8% / 39.9% / 14.3%`). Also caught a small edge case in `M=256×2` (`ch +1 min = 0.0%`) where `vhi <= vlo` bumped `vhi` above max; will fix threshold calibration so zero channels go dead. Next: test 2-level dual-threshold ZCA trits (`96` trits per `4×4` patch) + full Goal 1 end-to-end validation run (`K=28k`) to beat the k-means reference (`73.90%` `1×` / `75.64%` `14×` val).
+
+## [2026-12-18 22:45] Goal 1 L1 Probe Round 2: Dual-Tau (96-trit) Pure-TM L1 crushes k-means (+3.40%)
+
+**config**
+- protocol: same `45k` train / `5k` val 21-bin pure-Tsetlin `±1` linear probe, now testing 2-level dual-threshold ZCA trits (`48` fine + `48` strong = `96` trits inside `TernaryPatch128`), fixed zero-dead-channel quantile calibration, and exact `-eval_pos` symmetric speedup
+- seed: 42
+
+**result**
+| Layer-1 Representation | C_out | Trits `(-1 / 0=⊥ / +1)` | Per-Ch `+1` Min/Max | 21-bin TM Linear Probe VAL | Delta vs K-Means (`60.46%`) |
+|---|---:|---|---|---:|---:|
+| `PureTM-L1` (`M=128×2, L=42, 1-tau 65`) | 272 | `43.4% / 39.3% / 17.3%` | `4.2% / 80.7%` | `62.26%` | `+1.80%` |
+| `PureTM-L1` (`M=128×2, L=56, dualTau 55/185`) | 272 | `43.9% / 39.1% / 17.0%` | `4.2% / 80.7%` | `62.66%` | `+2.20%` |
+| **`PureTM-L1` (`M=128×2, L=72, dualTau 45/175`)** | **272** | **`43.7% / 38.3% / 18.1%`** | **`4.2% / 100.0%`** | **`63.86%`** | **`+3.40%`** |
+| `PureTM-L1` (`M=256×2, L=56, dualTau 55/185`) | 528 | `47.0% / 38.7% / 14.2%` | `4.2% / 100.0%` | `62.88%` | `+2.42%` |
+
+**notes**
+2-level dual-threshold ZCA trits (`45/175`, `96` trits) with pure-Tsetlin competitive Type I clauses (`L=72`) jumped to **`63.86%` at equal 272 channels — beating `[NON-TM K-MEANS REF]` (`60.46%`) by `+3.40%`!** Zero dead channels (`min=4.2%`). Launching full Goal 1 end-to-end validation run (`K=28k`, `18 TR + 12 JR-TM`) to beat the k-means reference (`73.90%` `1×` / `75.64%` `14×` val).
+
+## [2026-12-18 22:57] GOAL 1 ACHIEVED: PureTM-L1 (100% pure TA, dualTau 96-trit, K=28k) beats [NON-TM K-MEANS REF]
+
+**config**
+- model: `PureTMLayeredModel` (`PureTMCompetitiveL1 P=4, M=128×2=256 + 16 DC = 272ch`, `dualTau 45/175` `96` trits, `L=72`, `mis=1`, `pos=15%`, `neg=47%`, `100%` pure TA Type I feedback, ZERO k-means, ZERO PCA eigen-filters, ZERO HOG; `L2: K=28,000` CSA clauses + scaled 21-bin pure-TM skip `>>3`, pure Tsetlin `±1` JR + train-only 5k class-mean centring)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- key hyperparameters: `18 TR + 12 JR-TM`, `T=5200`, `T_jr=26000`, `S=128`, `max_inc=40`, `w_max_jr=512`, `jr-swa=eq`, `jr-drop=1/8`, `combTR(ep>=5, 75%, mult=5)`, `14×` TTA
+- seed: 42
+
+**result**
+- Pre-L2 Trit Gate: `43.7% (-1) / 38.3% (0=⊥) / 18.1% (+1)`, `min_ch_+1 = 4.2%`, 21-bin linear probe = **`63.86%`** (vs k-means ref `60.46%`, **`+3.40%`**)
+- **VAL Raw:** `1× = 75.14%` / **`14× = 76.50%`** (beats `[NON-TM K-MEANS REF]` `73.90% / 75.64%` by **`+1.24%` `1×` / `+0.86%` `14×`**!)
+- **VAL Train-Only Centred (strict 5k train mean offset, zero val leakage):** **`1× = 76.90%` / `14× = 78.18%`**!
+- Total clauses: `28,128` (`128` L1 + `28,000` L2), stripped size: **`5.01 MB`** (smaller than k-means ref `5.64 MB`), L1 fit: `2.2s`, total train time: `666.6s`, Peak RSS: `728.0 MB`.
+
+**notes**
+**GOAL 1 COMPLETE!** A 100% pure Tsetlin Layer-1 over exact ZCA-whitened ternary patches (`PureTMCompetitiveL1`) cleanly defeated spherical k-means on EVERY metric: `+3.40%` on 21-bin linear probe (`63.86%` vs `60.46%`), `+1.24% / +0.86%` raw (`75.14% / 76.50%` vs `73.90% / 75.64%`), and **`76.90%` `1×` / `78.18%` `14×`** with strict train-only class-mean centring — in a smaller `5.01 MB` model (and was still climbing at Ep 30!). Note: still-climbing curve (`74.82 -> 74.94 -> 75.14%`) and `+1.76%` gain from train-only centring show we can push even higher with more JR rounds / train-only bias centring built into the final SWA step. Next: **GOAL 2** — Frozen Pure-TM Layer 1 + Pure-TM Layer 2 beating Layer 1 alone at **equal total size** (`K_L1=14k + K_L2=14k` vs `L1_solo=28k`, with mandatory pre-L2 trit-balance & linear-probe gate).

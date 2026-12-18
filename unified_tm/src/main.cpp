@@ -10,9 +10,13 @@
 #include <vector>
 #include "utm_bench_diag.hpp"
 #include "utm_datasets.hpp"
+#include "utm_greedy2.hpp"
 #include "utm_layered_model.hpp"
 #include "utm_model.hpp"
+#include "utm_pure_l1.hpp"
+#include "utm_pure_layered.hpp"
 #include "utm_sparse_tm.hpp"
+#include "utm_zca_dict_model.hpp"
 
 using namespace utm;
 
@@ -177,6 +181,23 @@ int main(int argc, char** argv) {
     int use_skip = 1;
     int skip_scale = 2;
 
+    // Greedy 2-Layer Whitened Ternary knobs
+    int g2_nf3 = 12, g2_nf5 = 12;
+    int g2_tau_lo = 32, g2_tau_hi = 175;
+    int g2_add_v0 = 0;
+    int g2_l2_parts = 192;
+    int g2_l2_unk_band = 3;
+    int g2_l2_concat_l0 = 0;
+    int g2_l2_clauses = 28000;
+    int g2_l2_T = 5200;
+    int g2_l2_epochs = 14;
+    int g2_l2_jr_epochs = 10;
+    int g2_skip_num = 1, g2_skip_den = 1;
+    int zd_tern_atoms = 1;
+    int zd_skip_shift = 6;
+    int pl_dual_tau = 1;
+    int pl_tau2 = 185;
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--task" && i + 1 < argc) task = argv[++i];
@@ -249,12 +270,298 @@ int main(int argc, char** argv) {
         else if (a == "--l1-neg-pct" && i + 1 < argc) l1_neg_pct = std::stoi(argv[++i]);
         else if (a == "--use-skip" && i + 1 < argc) use_skip = std::stoi(argv[++i]);
         else if (a == "--skip-scale" && i + 1 < argc) skip_scale = std::stoi(argv[++i]);
+        else if (a == "--nf3" && i + 1 < argc) g2_nf3 = std::stoi(argv[++i]);
+        else if (a == "--nf5" && i + 1 < argc) g2_nf5 = std::stoi(argv[++i]);
+        else if (a == "--tau-lo" && i + 1 < argc) g2_tau_lo = std::stoi(argv[++i]);
+        else if (a == "--tau-hi" && i + 1 < argc) g2_tau_hi = std::stoi(argv[++i]);
+        else if (a == "--add-v0" && i + 1 < argc) g2_add_v0 = std::stoi(argv[++i]);
+        else if (a == "--l2-parts" && i + 1 < argc) g2_l2_parts = std::stoi(argv[++i]);
+        else if (a == "--l2-unk-band" && i + 1 < argc) g2_l2_unk_band = std::stoi(argv[++i]);
+        else if (a == "--l2-concat-l0" && i + 1 < argc) g2_l2_concat_l0 = std::stoi(argv[++i]);
+        else if (a == "--l2-clauses" && i + 1 < argc) g2_l2_clauses = std::stoi(argv[++i]);
+        else if (a == "--l2-T" && i + 1 < argc) g2_l2_T = std::stoi(argv[++i]);
+        else if (a == "--l2-epochs" && i + 1 < argc) g2_l2_epochs = std::stoi(argv[++i]);
+        else if (a == "--l2-jr-epochs" && i + 1 < argc) g2_l2_jr_epochs = std::stoi(argv[++i]);
+        else if (a == "--l1-skip-num" && i + 1 < argc) g2_skip_num = std::stoi(argv[++i]);
+        else if (a == "--l1-skip-den" && i + 1 < argc) g2_skip_den = std::stoi(argv[++i]);
+        else if (a == "--tern-atoms" && i + 1 < argc) zd_tern_atoms = std::stoi(argv[++i]);
+        else if (a == "--skip-shift" && i + 1 < argc) zd_skip_shift = std::stoi(argv[++i]);
+        else if (a == "--dual-tau" && i + 1 < argc) pl_dual_tau = std::stoi(argv[++i]);
+        else if (a == "--tau2" && i + 1 < argc) pl_tau2 = std::stoi(argv[++i]);
     }
 
     omp_set_num_threads(threads);
 
     if (!merge_paths.empty()) {
         return run_merge_scores(test_path, task == "sparse", val_split, train_path, merge_paths);
+    }
+
+    if (task == "l1probe") {
+        auto tr_ds = ImageDataset::load_utmi(train_path);
+        int n_tr = static_cast<int>(tr_ds.items.size());
+        int vs = (val_split > 0 && val_split < n_tr) ? val_split : 5000;
+        std::vector<Image> val_pool(tr_ds.items.end() - vs, tr_ds.items.end());
+        n_tr -= vs;
+        std::vector<int> train_indices(n_tr);
+        std::iota(train_indices.begin(), train_indices.end(), 0);
+
+        std::cout << "=== L1 Trit-Balance + 21-bin Pure-TM Linear Probe (N_tr=" << n_tr
+                  << ", N_val=" << val_pool.size() << ") ===\n" << std::flush;
+
+        // 1. [NON-TM K-MEANS REF] Baseline to beat (Coates & Ng P=4 M=128x2 + 16 DC = 272ch)
+        {
+            FastRNG rng(seed);
+            ZCADictionaryEncoder ref_enc;
+            ref_enc.fit(tr_ds.items, train_indices, 4, 128, true, 0.1, 32, 175, rng);
+            run_l1_trit_and_linear_probe("NON-TM-KMEANS-REF(P4 M128x2)", tr_ds.items, train_indices, val_pool,
+                                         tr_ds.num_classes, ref_enc.C_out,
+                                         [&](const Image& im, TernaryMap& out) {
+                                             ref_enc.encode_to_16x16(im, out, nullptr);
+                                         });
+        }
+
+        // 2. Pure Pixel-Space Exact ZCA (3x3 + 5x5) -> 16x16x64 Kleene OR-pool (ZERO learning)
+        {
+            FastRNG rng(seed);
+            PureZCAPixelEncoder px_enc;
+            px_enc.fit(tr_ds.items, train_indices, 0.1, rng);
+            run_l1_trit_and_linear_probe("PureZCAPixel(3x3+5x5 64ch)", tr_ds.items, train_indices, val_pool,
+                                         tr_ds.num_classes, px_enc.C_out,
+                                         [&](const Image& im, TernaryMap& out) {
+                                             TernaryMap m32;
+                                             px_enc.encode(im, m32);
+                                             px_enc.pool_2x2_kleene(m32, out);
+                                         });
+        }
+
+        // 3. Pure-Tsetlin Competitive Layer-1 sweep
+        struct ProbeCfg { const char* name; int M; int max_inc; int mis; int tau; int pos_pct; int neg_pct; int iters; };
+        ProbeCfg cfgs[] = {
+            {"PureTM-L1(M128x2 L14 mis1 tau115)", 128, 14, 1, 115, 12, 50, 350000},
+            {"PureTM-L1(M128x2 L28 mis1 tau90)",  128, 28, 1,  90, 12, 50, 350000},
+            {"PureTM-L1(M128x2 L36 mis1 tau75)",  128, 36, 1,  75, 12, 50, 350000},
+            {"PureTM-L1(M128x2 L28 mis2 tau90)",  128, 28, 2,  90, 12, 50, 350000},
+            {"PureTM-L1(M256x2 L28 mis1 tau90)",  256, 28, 1,  90, 10, 55, 500000},
+        };
+        for (const auto& c : cfgs) {
+            FastRNG rng(seed);
+            PureTMCompetitiveL1 l1;
+            l1.fit_unsupervised(tr_ds.items, train_indices, c.M, 4, true, c.tau, 0.1,
+                                c.mis, c.max_inc, c.iters, c.pos_pct, c.neg_pct, true, rng);
+            run_l1_trit_and_linear_probe(c.name, tr_ds.items, train_indices, val_pool,
+                                         tr_ds.num_classes, l1.C_out,
+                                         [&](const Image& im, TernaryMap& out) {
+                                             std::vector<TernaryPatch128> pbuf;
+                                             l1.encode_to_16x16(im, pbuf, out);
+                                         });
+        }
+        return 0;
+    }
+
+    if (task == "l1probe2") {
+        auto tr_ds = ImageDataset::load_utmi(train_path);
+        int n_tr = static_cast<int>(tr_ds.items.size());
+        int vs = (val_split > 0 && val_split < n_tr) ? val_split : 5000;
+        std::vector<Image> val_pool(tr_ds.items.end() - vs, tr_ds.items.end());
+        n_tr -= vs;
+        std::vector<int> train_indices(n_tr);
+        std::iota(train_indices.begin(), train_indices.end(), 0);
+
+        std::cout << "=== L1 Probe Round 2: Dual-Tau (96-trit) & Higher Literal Budget (N_tr=" << n_tr
+                  << ", N_val=" << val_pool.size() << ") ===\n" << std::flush;
+
+        struct P2 { const char* name; int M; int max_inc; bool dt; int t1; int t2; int pos; int neg; int iters; };
+        P2 cfgs[] = {
+            {"PureTM-L1(M128x2 L42 1tau65)",         128, 42, false, 65, 185, 15, 47, 400000},
+            {"PureTM-L1(M128x2 L56 dualTau 55/185)", 128, 56, true,  55, 185, 15, 47, 400000},
+            {"PureTM-L1(M128x2 L72 dualTau 45/175)", 128, 72, true,  45, 175, 15, 47, 400000},
+            {"PureTM-L1(M256x2 L56 dualTau 55/185)", 256, 56, true,  55, 185, 12, 50, 500000},
+        };
+        for (const auto& c : cfgs) {
+            FastRNG rng(seed);
+            PureTMCompetitiveL1 l1;
+            l1.fit_unsupervised(tr_ds.items, train_indices, c.M, 4, true, c.t1, 0.1,
+                                1, c.max_inc, c.iters, c.pos, c.neg, true, rng, c.dt, c.t2, true);
+            run_l1_trit_and_linear_probe(c.name, tr_ds.items, train_indices, val_pool,
+                                         tr_ds.num_classes, l1.C_out,
+                                         [&](const Image& im, TernaryMap& out) {
+                                             std::vector<TernaryPatch128> pbuf;
+                                             l1.encode_to_16x16(im, pbuf, out);
+                                         });
+        }
+        return 0;
+    }
+
+    if (task == "purel1") {
+        auto tr_ds = ImageDataset::load_utmi(train_path);
+        auto te_ds = ImageDataset::load_utmi(test_path);
+        int n_train_full = static_cast<int>(tr_ds.items.size());
+        std::vector<Image> val_pool;
+        if (val_split > 0 && val_split < n_train_full) {
+            val_pool.assign(tr_ds.items.end() - val_split, tr_ds.items.end());
+            n_train_full -= val_split;
+        }
+        std::vector<int> train_indices(n_train_full);
+        std::iota(train_indices.begin(), train_indices.end(), 0);
+        const int n_train = static_cast<int>(train_indices.size());
+        const std::vector<Image>& eval_pool = (!val_pool.empty()) ? val_pool : te_ds.items;
+        const bool is_gray = (tr_ds.C == 1);
+        const bool flip = (allow_flip >= 0) ? (allow_flip != 0) : (!is_gray);
+        const bool jitter = (allow_jitter >= 0) ? (allow_jitter != 0) : (!is_gray);
+        const bool zero_border = is_gray;
+
+        PureLayeredConfig pc;
+        pc.H = tr_ds.H; pc.W = tr_ds.W; pc.C = tr_ds.C;
+        pc.num_classes = tr_ds.num_classes;
+        pc.seed = seed;
+        pc.l1_p1 = l1_p1; pc.l1_m1 = l1_m1;
+        pc.l1_p2 = l1_p2; pc.l1_m2 = l1_m2;
+        pc.dual_tau = (pl_dual_tau != 0);
+        pc.tau1_q8 = l1_tau;
+        pc.tau2_q8 = pl_tau2;
+        pc.eps_zca = l1_eps;
+        pc.l1_mis_pen = l1_mis;
+        pc.l1_max_inc = l1_max_inc;
+        pc.l1_iters = l1_iters;
+        pc.l1_pos_pct = l1_pos_pct;
+        pc.l1_neg_pct = l1_neg_pct;
+        pc.use_skip = (use_skip != 0);
+        pc.skip_shift = zd_skip_shift;
+        pc.cutout_size = cutout;
+        pc.use_subspace_routing = (subspace_ov != 0);
+
+        if (clauses_ov > 0) {
+            double r = static_cast<double>(clauses_ov) / 28000.0;
+            pc.k_mid   = std::max(pc.num_classes * 2, static_cast<int>(7000 * r));
+            pc.k_d2    = std::max(pc.num_classes * 2, static_cast<int>(6000 * r));
+            pc.k_k5    = std::max(pc.num_classes * 2, static_cast<int>(6000 * r));
+            pc.k_wide  = std::max(pc.num_classes * 2, static_cast<int>(4000 * r));
+            pc.k_wide2 = std::max(pc.num_classes * 2, static_cast<int>(3000 * r));
+            pc.k_pyr   = std::max(pc.num_classes * 2, static_cast<int>(2000 * r));
+        }
+        if (t_margin_ov > 0) pc.T_margin = t_margin_ov;
+        if (s_den_ov > 1) pc.spec_den = static_cast<uint32_t>(s_den_ov);
+        if (max_inc_ov > 0) pc.max_inc = max_inc_ov;
+        if (drop_den_ov >= 0) { pc.drop_den = static_cast<uint32_t>(drop_den_ov); pc.drop_num = (drop_den_ov > 1) ? 1U : 0U; }
+        if (neg_hard_ov >= 0) pc.neg_hard_pct = neg_hard_ov;
+
+        auto t_l1_0 = std::chrono::steady_clock::now();
+        PureTMLayeredModel model;
+        model.fit_layer1_and_init(pc, tr_ds.items, train_indices);
+        double l1_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l1_0).count();
+
+        const int T_jr = (jt_margin_ov > 0) ? jt_margin_ov : (pc.T_margin * 5);
+        const int comb_T = pc.T_margin * std::max(1, comb_tr_mult);
+        std::cout << "[UTM-PureL1] " << pc.H << "x" << pc.W << "x" << pc.C << " (" << pc.num_classes << " cls)"
+                  << " | N_tr=" << n_train << " N_ev=" << eval_pool.size() << (val_split > 0 ? " [VAL]" : " [TEST]")
+                  << " | PureTM-L1(C_map=" << model.C_map << ", fit=" << std::fixed << std::setprecision(1) << l1_s << "s)"
+                  << " | L2_K=" << model.total_l2_clauses() << " | skip=" << pc.use_skip
+                  << " | T=" << pc.T_margin << " T_jr=" << T_jr << " | threads=" << threads << "\n" << std::flush;
+
+        std::vector<int> order = train_indices;
+        FastRNG master_rng(seed + 1337ULL);
+        const int batch_sz = (batch_ov > 0) ? batch_ov : std::max(16, threads * 4);
+        std::vector<PureTMLayeredModel::Workspace> tr_ws(batch_sz), ev_ws(threads);
+        std::vector<Image> batch_imgs(batch_sz);
+        std::vector<uint64_t> batch_seeds(batch_sz), batch_cseeds(batch_sz), aug_seeds(batch_sz);
+
+        auto eval_pl = [&](const std::vector<Image>& pool, bool use_swa, int views, bool use_centre,
+                           std::vector<int32_t>* sc_out = nullptr) -> double {
+            if (pool.empty()) return -1.0;
+            if (use_swa) model.prepare_swa_weights();
+            const int np = static_cast<int>(pool.size());
+            int ok = 0;
+            if (sc_out) sc_out->assign(static_cast<size_t>(np) * pc.num_classes, 0);
+            #pragma omp parallel for reduction(+:ok) schedule(static)
+            for (int i = 0; i < np; ++i) {
+                int tid = omp_get_thread_num();
+                std::vector<int32_t> row_sc;
+                int pred = model.forward_tta(pool[i], ev_ws[tid], use_swa, views, flip, zero_border,
+                                             use_centre, sc_out ? &row_sc : nullptr);
+                if (pred == pool[i].label) ++ok;
+                if (sc_out) std::copy(row_sc.begin(), row_sc.end(), sc_out->data() + static_cast<size_t>(i) * pc.num_classes);
+            }
+            return 100.0 * ok / std::max(1, np);
+        };
+
+        auto t0 = std::chrono::steady_clock::now();
+        for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
+            const bool is_jr = (ep > epochs);
+            if (ep == epochs + 1) {
+                if (jr_drop_den > 1) model.set_drop(1U, static_cast<uint32_t>(jr_drop_den));
+                else model.set_drop(0, 0);
+                if (jr_swa_mode == 1) model.reset_swa(true);
+            }
+            for (int i = n_train - 1; i > 0; --i)
+                std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+
+            int cur_sh = is_jr ? std::max(1, max_shift - 1) : max_shift;
+            int cur_dg = is_jr ? (max_deg / 2) : max_deg;
+            int cur_cut = is_jr ? std::max(0, pc.cutout_size - 1) : pc.cutout_size;
+            int tr_ok = 0;
+            const bool need_seed = (!is_jr) || (jr_drop_den > 1);
+            for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                int bN = std::min(batch_sz, n_train - b0);
+                for (int b = 0; b < bN; ++b) {
+                    aug_seeds[b] = master_rng.next_u64() | 1ULL;
+                    batch_seeds[b] = need_seed ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                    batch_cseeds[b] = cur_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                }
+                #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                for (int b = 0; b < bN; ++b) {
+                    FastRNG arng(aug_seeds[b]);
+                    batch_imgs[b] = augment_image(tr_ds.items[order[b0 + b]], arng, flip, cur_sh, cur_dg, jitter, zero_border);
+                    int pred = model.forward(batch_imgs[b], tr_ws[b], batch_seeds[b], false, cur_cut, batch_cseeds[b], false);
+                    if (pred == batch_imgs[b].label) ++tr_ok;
+                }
+                if (!is_jr) {
+                    int cp = (comb_tr_ep > 0 && ep >= comb_tr_ep) ? comb_tr_pct : 0;
+                    model.backward_batch_tr(batch_imgs.data(), tr_ws.data(), bN, master_rng, cp > 0 ? comb_T : 0, cp);
+                } else {
+                    model.backward_batch_tm_jr(batch_imgs.data(), tr_ws.data(), bN, master_rng, T_jr, w_max_jr);
+                }
+                if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_jr)) model.accumulate_swa();
+            }
+            if (is_jr) model.decay_weights(64);
+            if (ep >= 2 || is_jr) model.accumulate_swa();
+
+            double acc_1x = eval_pl(eval_pool, model.joint_swa_count > 0, 1, false);
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  Ep " << std::setw(2) << ep << (is_jr ? " [JR-TM]" : " [TR]")
+                      << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
+                      << " | 1x=" << acc_1x << "%"
+                      << " | stripped=" << (model.compact_inference_bytes() / 1048576.0) << " MB"
+                      << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;
+        }
+
+        const bool swa_fin = (model.joint_swa_count > 0);
+        model.compute_train_centring(tr_ds.items, train_indices, swa_fin, 5000);
+        std::vector<int32_t> sc_ev, sc_te;
+        double ev_1x_raw = eval_pl(eval_pool, swa_fin, 1, false);
+        double ev_1x_cen = eval_pl(eval_pool, swa_fin, 1, true);
+        double ev_tta_raw = (tta_views > 1) ? eval_pl(eval_pool, swa_fin, tta_views, false) : ev_1x_raw;
+        double ev_tta_cen = (tta_views > 1)
+                          ? eval_pl(eval_pool, swa_fin, tta_views, true, !save_val_scores_path.empty() ? &sc_ev : nullptr)
+                          : ev_1x_cen;
+        if (!save_val_scores_path.empty() && !sc_ev.empty())
+            save_score_table(save_val_scores_path, static_cast<int>(eval_pool.size()), pc.num_classes, sc_ev);
+
+        double te_1x = -1.0, te_tta = -1.0;
+        if (final_only || val_pool.empty()) {
+            te_1x = eval_pl(te_ds.items, swa_fin, 1, true);
+            te_tta = (tta_views > 1)
+                   ? eval_pl(te_ds.items, swa_fin, tta_views, true, !save_scores_path.empty() ? &sc_te : nullptr)
+                   : te_1x;
+            if (!save_scores_path.empty() && !sc_te.empty())
+                save_score_table(save_scores_path, static_cast<int>(te_ds.items.size()), pc.num_classes, sc_te);
+        }
+        std::cout << "\n[FINAL-PUREL1] EV raw=" << std::fixed << std::setprecision(2) << ev_1x_raw << "%/" << ev_tta_raw
+                  << "% | EV train-centred=" << ev_1x_cen << "%/" << ev_tta_cen
+                  << "% | TEST(centred)=" << te_1x << "%/" << te_tta
+                  << "% | TotalK=" << model.total_clauses()
+                  << " | Stripped=" << (model.compact_inference_bytes() / 1048576.0)
+                  << " MB | PeakRSS=" << std::setprecision(1) << get_peak_rss_mb() << " MB\n";
+        return 0;
     }
 
     if (task == "sparse") {
@@ -427,6 +734,422 @@ int main(int argc, char** argv) {
                 save_score_table(save_scores_path, eval_n, eval_ds->num_classes, best_scores);
             }
         }
+        return 0;
+    }
+
+    if (task == "zcadict") {
+        auto tr_ds = ImageDataset::load_utmi(train_path);
+        auto te_ds = ImageDataset::load_utmi(test_path);
+
+        int n_train_full = static_cast<int>(tr_ds.items.size());
+        std::vector<Image> val_pool;
+        if (val_split > 0 && val_split < n_train_full) {
+            val_pool.assign(tr_ds.items.end() - val_split, tr_ds.items.end());
+            n_train_full -= val_split;
+        }
+        std::vector<int> train_indices(n_train_full);
+        std::iota(train_indices.begin(), train_indices.end(), 0);
+        const int n_train = static_cast<int>(train_indices.size());
+        const std::vector<Image>& eval_pool = (!val_pool.empty()) ? val_pool : te_ds.items;
+        const bool is_gray = (tr_ds.C == 1);
+        const bool flip = (allow_flip >= 0) ? (allow_flip != 0) : (!is_gray);
+        const bool jitter = (allow_jitter >= 0) ? (allow_jitter != 0) : (!is_gray);
+        const bool zero_border = is_gray;
+
+        ZCADictConfig zc;
+        zc.H = tr_ds.H; zc.W = tr_ds.W; zc.C = tr_ds.C;
+        zc.num_classes = tr_ds.num_classes;
+        zc.seed = seed;
+        zc.p1 = l1_p1; zc.m1 = l1_m1;
+        zc.p2 = l1_p2; zc.m2 = l1_m2;
+        zc.ternary_atoms = (zd_tern_atoms != 0);
+        zc.eps_zca = l1_eps;
+        zc.tau_lo_q8 = g2_tau_lo;
+        zc.tau_hi_q8 = g2_tau_hi;
+        zc.skip_grade_shift = zd_skip_shift;
+        zc.use_skip = (use_skip != 0);
+        zc.skip_mult = skip_scale;
+        if (clauses_ov >= 0) {
+            if (clauses_ov == 0) {
+                zc.k_mid = zc.k_d2 = zc.k_k5 = zc.k_wide = zc.k_wide2 = zc.k_pyr = 0;
+            } else {
+                double r = static_cast<double>(clauses_ov) / 28000.0;
+                zc.k_mid   = std::max(zc.num_classes * 2, static_cast<int>(7000 * r));
+                zc.k_d2    = std::max(zc.num_classes * 2, static_cast<int>(6000 * r));
+                zc.k_k5    = std::max(zc.num_classes * 2, static_cast<int>(6000 * r));
+                zc.k_wide  = std::max(zc.num_classes * 2, static_cast<int>(4000 * r));
+                zc.k_wide2 = std::max(zc.num_classes * 2, static_cast<int>(3000 * r));
+                zc.k_pyr   = std::max(zc.num_classes * 2, static_cast<int>(2000 * r));
+            }
+        }
+        if (t_margin_ov > 0) zc.T_margin = t_margin_ov;
+        if (s_den_ov > 1) zc.spec_den = static_cast<uint32_t>(s_den_ov);
+        if (max_inc_ov > 0) zc.max_inc = max_inc_ov;
+        if (drop_den_ov >= 0) { zc.drop_den = static_cast<uint32_t>(drop_den_ov); zc.drop_num = (drop_den_ov > 1) ? 1U : 0U; }
+        if (neg_hard_ov >= 0) zc.neg_hard_pct = neg_hard_ov;
+        zc.cutout_size = cutout;
+
+        auto t_fit0 = std::chrono::steady_clock::now();
+        ZCADictLayeredTM model;
+        model.fit_and_init(zc, tr_ds.items, train_indices);
+        double fit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fit0).count();
+
+        const int T_jr = (jt_margin_ov > 0) ? jt_margin_ov : (zc.T_margin * 5);
+        const int comb_T = zc.T_margin * std::max(1, comb_tr_mult);
+        std::cout << "[UTM-ZCADict] " << zc.H << "x" << zc.W << "x" << zc.C
+                  << " | N_tr=" << n_train << " N_ev=" << eval_pool.size() << (val_split > 0 ? " [VAL]" : " [TEST]")
+                  << " | Dict(P" << zc.p1 << ":" << zc.m1 << "+P" << zc.p2 << ":" << zc.m2
+                  << " -> C_map=" << model.C_map << ", fit=" << std::fixed << std::setprecision(1) << fit_s << "s)"
+                  << " | L2_K=" << model.total_clauses() << " | skip=" << zc.use_skip << "(x" << zc.skip_mult << ")"
+                  << " | T=" << zc.T_margin << " T_jr=" << T_jr << " | threads=" << threads << "\n" << std::flush;
+
+        std::vector<int> order = train_indices;
+        FastRNG master_rng(seed + 1337ULL);
+        const int batch_sz = (batch_ov > 0) ? batch_ov : std::max(16, threads * 4);
+        std::vector<ZCADictLayeredTM::Workspace> tr_ws(batch_sz);
+        std::vector<Image> batch_imgs(batch_sz);
+        std::vector<uint64_t> batch_seeds(batch_sz), batch_cseeds(batch_sz), aug_seeds(batch_sz);
+        std::vector<ZCADictLayeredTM::Workspace> ev_ws(threads);
+
+        auto eval_zd = [&](const std::vector<Image>& pool, bool use_swa, int views,
+                           double* skip_solo_out = nullptr, std::vector<int32_t>* sc_out = nullptr) -> double {
+            if (pool.empty()) return -1.0;
+            if (use_swa) model.prepare_swa_weights();
+            const int np = static_cast<int>(pool.size());
+            int ok = 0, ok_sk = 0;
+            if (sc_out) sc_out->assign(static_cast<size_t>(np) * zc.num_classes, 0);
+            #pragma omp parallel for reduction(+:ok,ok_sk) schedule(static)
+            for (int i = 0; i < np; ++i) {
+                int tid = omp_get_thread_num();
+                std::vector<int32_t> row_sc, row_sk;
+                int pred = model.forward_tta(pool[i], ev_ws[tid], use_swa, views, flip, zero_border,
+                                             sc_out ? &row_sc : nullptr, (zc.use_skip && skip_solo_out) ? &row_sk : nullptr);
+                if (pred == pool[i].label) ++ok;
+                if (zc.use_skip && skip_solo_out) {
+                    int bs = 0;
+                    for (int y = 1; y < zc.num_classes; ++y) if (row_sk[y] > row_sk[bs]) bs = y;
+                    if (bs == pool[i].label) ++ok_sk;
+                }
+                if (sc_out) std::copy(row_sc.begin(), row_sc.end(), sc_out->data() + static_cast<size_t>(i) * zc.num_classes);
+            }
+            if (skip_solo_out) *skip_solo_out = 100.0 * ok_sk / std::max(1, np);
+            return 100.0 * ok / std::max(1, np);
+        };
+
+        auto t0 = std::chrono::steady_clock::now();
+        for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
+            const bool is_jr = (ep > epochs);
+            if (ep == epochs + 1) {
+                if (jr_drop_den > 1) model.set_drop(1U, static_cast<uint32_t>(jr_drop_den));
+                else model.set_drop(0, 0);
+                if (jr_swa_mode == 1) model.reset_swa(true);
+            }
+            for (int i = n_train - 1; i > 0; --i)
+                std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+
+            int cur_sh = is_jr ? std::max(1, max_shift - 1) : max_shift;
+            int cur_dg = is_jr ? (max_deg / 2) : max_deg;
+            int cur_cut = is_jr ? std::max(0, zc.cutout_size - 1) : zc.cutout_size;
+            int tr_ok = 0;
+            const bool need_seed = (!is_jr) || (jr_drop_den > 1);
+            for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                int bN = std::min(batch_sz, n_train - b0);
+                for (int b = 0; b < bN; ++b) {
+                    aug_seeds[b] = master_rng.next_u64() | 1ULL;
+                    batch_seeds[b] = need_seed ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                    batch_cseeds[b] = cur_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                }
+                #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                for (int b = 0; b < bN; ++b) {
+                    FastRNG arng(aug_seeds[b]);
+                    batch_imgs[b] = augment_image(tr_ds.items[order[b0 + b]], arng, flip, cur_sh, cur_dg, jitter, zero_border);
+                    int pred = model.forward(batch_imgs[b], tr_ws[b], batch_seeds[b], false, cur_cut, batch_cseeds[b]);
+                    if (pred == batch_imgs[b].label) ++tr_ok;
+                }
+                if (!is_jr) {
+                    int cp = (comb_tr_ep > 0 && ep >= comb_tr_ep) ? comb_tr_pct : 0;
+                    model.backward_batch_tr(batch_imgs.data(), tr_ws.data(), bN, master_rng, cp > 0 ? comb_T : 0, cp);
+                } else {
+                    model.backward_batch_tm_jr(batch_imgs.data(), tr_ws.data(), bN, master_rng, T_jr, w_max_jr);
+                }
+                if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_jr)) model.accumulate_swa();
+            }
+            if (is_jr) model.decay_weights(64);
+            if (ep >= 2 || is_jr) model.accumulate_swa();
+
+            double sk_solo = 0.0;
+            double acc_1x = eval_zd(eval_pool, model.joint_swa_count > 0, 1, &sk_solo);
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  Ep " << std::setw(2) << ep << (is_jr ? " [JR-TM]" : " [TR]")
+                      << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
+                      << " | skip=" << sk_solo << "%"
+                      << " | 1x=" << acc_1x << "%"
+                      << " | stripped=" << (model.compact_inference_bytes() / 1048576.0) << " MB"
+                      << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;
+        }
+
+        double sk_1x = 0.0, sk_tta = 0.0;
+        std::vector<int32_t> sc_ev, sc_te;
+        double ev_1x = eval_zd(eval_pool, model.joint_swa_count > 0, 1, &sk_1x);
+        double ev_tta = (tta_views > 1)
+                      ? eval_zd(eval_pool, model.joint_swa_count > 0, tta_views, &sk_tta, !save_val_scores_path.empty() ? &sc_ev : nullptr)
+                      : ev_1x;
+        if (!save_val_scores_path.empty() && !sc_ev.empty()) save_score_table(save_val_scores_path, static_cast<int>(eval_pool.size()), zc.num_classes, sc_ev);
+
+        double te_1x = -1.0, te_tta = -1.0;
+        if (final_only || val_pool.empty()) {
+            te_1x = eval_zd(te_ds.items, model.joint_swa_count > 0, 1);
+            te_tta = (tta_views > 1)
+                   ? eval_zd(te_ds.items, model.joint_swa_count > 0, tta_views, nullptr, !save_scores_path.empty() ? &sc_te : nullptr)
+                   : te_1x;
+            if (!save_scores_path.empty() && !sc_te.empty()) save_score_table(save_scores_path, static_cast<int>(te_ds.items.size()), zc.num_classes, sc_te);
+        }
+        std::cout << "\n[FINAL-ZCADICT] SKIP=" << std::fixed << std::setprecision(2) << sk_1x << "%/" << sk_tta
+                  << "% | EV 1x=" << ev_1x << "% / TTA(" << tta_views << "x)=" << ev_tta
+                  << "% | TEST 1x=" << te_1x << "% / TTA(" << tta_views << "x)=" << te_tta
+                  << "% | Stripped=" << (model.compact_inference_bytes() / 1048576.0)
+                  << " MB | PeakRSS=" << std::setprecision(1) << get_peak_rss_mb() << " MB\n";
+        return 0;
+    }
+
+    if (task == "greedy2") {
+        auto tr_ds = ImageDataset::load_utmi(train_path);
+        auto te_ds = ImageDataset::load_utmi(test_path);
+
+        int n_train_full = static_cast<int>(tr_ds.items.size());
+        std::vector<Image> val_pool;
+        if (val_split > 0 && val_split < n_train_full) {
+            val_pool.assign(tr_ds.items.end() - val_split, tr_ds.items.end());
+            n_train_full -= val_split;
+        }
+        std::vector<int> train_indices(n_train_full);
+        std::iota(train_indices.begin(), train_indices.end(), 0);
+        const int n_train = static_cast<int>(train_indices.size());
+        const std::vector<Image>& eval_pool = (!val_pool.empty()) ? val_pool : te_ds.items;
+        const bool is_gray = (tr_ds.C == 1);
+        const bool flip = (allow_flip >= 0) ? (allow_flip != 0) : (!is_gray);
+        const bool jitter = (allow_jitter >= 0) ? (allow_jitter != 0) : (!is_gray);
+        const bool zero_border = is_gray;
+
+        Greedy2Config gc;
+        gc.H = tr_ds.H; gc.W = tr_ds.W; gc.C = tr_ds.C;
+        gc.num_classes = tr_ds.num_classes;
+        gc.seed = seed;
+        gc.nf3 = g2_nf3; gc.nf5 = g2_nf5;
+        gc.tau_lo_q8 = g2_tau_lo; gc.tau_hi_q8 = g2_tau_hi;
+        gc.eps_zca = l1_eps;
+        gc.add_v0_branch = (g2_add_v0 != 0);
+        gc.l1_clauses = (clauses_ov > 0) ? clauses_ov : 28000;
+        gc.l1_T = (t_margin_ov > 0) ? t_margin_ov : 5200;
+        gc.l2_parts = g2_l2_parts;
+        gc.l2_unk_band = g2_l2_unk_band;
+        gc.l2_concat_l0 = (g2_l2_concat_l0 != 0);
+        gc.l2_clauses = g2_l2_clauses;
+        gc.l2_T = g2_l2_T;
+        gc.l1_skip_num = g2_skip_num;
+        gc.l1_skip_den = g2_skip_den;
+        if (s_den_ov > 1) gc.spec_den = static_cast<uint32_t>(s_den_ov);
+        if (max_inc_ov > 0) gc.max_inc = max_inc_ov;
+        if (drop_den_ov >= 0) { gc.drop_den = static_cast<uint32_t>(drop_den_ov); gc.drop_num = (drop_den_ov > 1) ? 1U : 0U; }
+        if (neg_hard_ov >= 0) gc.neg_hard_pct = neg_hard_ov;
+        gc.cutout_size = cutout;
+        gc.dense_k5 = (dense_k5 != 0);
+
+        auto t_fit0 = std::chrono::steady_clock::now();
+        Greedy2LayerTM model;
+        model.init_l1(gc, tr_ds.items, train_indices);
+        double fit_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fit0).count();
+
+        const int l1_Tjr = (jt_margin_ov > 0) ? jt_margin_ov : (gc.l1_T * 5);
+        const int l1_Tcomb = gc.l1_T * std::max(1, comb_tr_mult);
+        std::cout << "[UTM-Greedy2] " << gc.H << "x" << gc.W << "x" << gc.C
+                  << " | N_tr=" << n_train << " N_ev=" << eval_pool.size() << (val_split > 0 ? " [VAL]" : " [TEST]")
+                  << " | Whitened L0(3x3:" << gc.nf3 << "x2 + 5x5:" << gc.nf5 << "x2 + DC -> " << model.l0_C
+                  << "ch, fit=" << std::fixed << std::setprecision(1) << fit_s << "s, v0=" << gc.add_v0_branch << ")"
+                  << " | L1_K=" << gc.l1_clauses << " T=" << gc.l1_T << " T_jr=" << l1_Tjr
+                  << " | L2_parts=" << gc.l2_parts << " L2_K=" << gc.l2_clauses << " (ep=" << g2_l2_epochs << "+" << g2_l2_jr_epochs << ")"
+                  << " | threads=" << threads << "\n" << std::flush;
+
+        std::vector<int> order = train_indices;
+        FastRNG master_rng(seed + 1337ULL);
+        const int batch_sz = (batch_ov > 0) ? batch_ov : std::max(16, threads * 4);
+        std::vector<Greedy2LayerTM::Workspace> tr_ws(batch_sz);
+        std::vector<Image> batch_imgs(batch_sz);
+        std::vector<uint64_t> batch_seeds(batch_sz), batch_cseeds(batch_sz), aug_seeds(batch_sz);
+        std::vector<Greedy2LayerTM::Workspace> ev_ws(threads);
+
+        auto eval_g2 = [&](const std::vector<Image>& pool, bool use_l2, bool use_swa, int views,
+                           double* l2_solo_out = nullptr, std::vector<int32_t>* sc_out = nullptr) -> double {
+            if (pool.empty()) return -1.0;
+            if (use_swa) {
+                if (use_l2) model.prepare_l2_swa();
+                else model.prepare_l1_swa();
+            }
+            const int np = static_cast<int>(pool.size());
+            int ok = 0, ok_l2 = 0;
+            if (sc_out) sc_out->assign(static_cast<size_t>(np) * gc.num_classes, 0);
+            #pragma omp parallel for reduction(+:ok,ok_l2) schedule(static)
+            for (int i = 0; i < np; ++i) {
+                int tid = omp_get_thread_num();
+                std::vector<int32_t> row_sc, row_l2;
+                int pred = model.forward_tta(pool[i], ev_ws[tid], use_l2, use_swa, views, flip, zero_border,
+                                             sc_out ? &row_sc : nullptr, (use_l2 && l2_solo_out) ? &row_l2 : nullptr);
+                if (pred == pool[i].label) ++ok;
+                if (use_l2 && l2_solo_out) {
+                    int b2 = 0;
+                    for (int y = 1; y < gc.num_classes; ++y) if (row_l2[y] > row_l2[b2]) b2 = y;
+                    if (b2 == pool[i].label) ++ok_l2;
+                }
+                if (sc_out) std::copy(row_sc.begin(), row_sc.end(), sc_out->data() + static_cast<size_t>(i) * gc.num_classes);
+            }
+            if (l2_solo_out) *l2_solo_out = 100.0 * ok_l2 / std::max(1, np);
+            return 100.0 * ok / std::max(1, np);
+        };
+
+        auto t0 = std::chrono::steady_clock::now();
+        // ==================== PHASE 1: GREEDY LAYER-1 TRAINING ====================
+        for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
+            const bool is_jr = (ep > epochs);
+            if (ep == epochs + 1) {
+                if (jr_drop_den > 1) model.set_l1_drop(1U, static_cast<uint32_t>(jr_drop_den));
+                else model.set_l1_drop(0, 0);
+                if (jr_swa_mode == 1) model.reset_l1_swa(true);
+            }
+            for (int i = n_train - 1; i > 0; --i)
+                std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+
+            int cur_sh = is_jr ? std::max(1, max_shift - 1) : max_shift;
+            int cur_dg = is_jr ? (max_deg / 2) : max_deg;
+            int cur_cut = is_jr ? std::max(0, cutout - 2) : cutout;
+            int tr_ok = 0;
+            const bool need_seed = (!is_jr) || (jr_drop_den > 1);
+            for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                int bN = std::min(batch_sz, n_train - b0);
+                for (int b = 0; b < bN; ++b) {
+                    aug_seeds[b] = master_rng.next_u64() | 1ULL;
+                    batch_seeds[b] = need_seed ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                    batch_cseeds[b] = cur_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                }
+                #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                for (int b = 0; b < bN; ++b) {
+                    FastRNG arng(aug_seeds[b]);
+                    batch_imgs[b] = augment_image(tr_ds.items[order[b0 + b]], arng, flip, cur_sh, cur_dg, jitter, zero_border);
+                    int pred = model.forward_l1(batch_imgs[b], tr_ws[b], batch_seeds[b], false, cur_cut, batch_cseeds[b]);
+                    if (pred == batch_imgs[b].label) ++tr_ok;
+                }
+                if (!is_jr) {
+                    int cp = (comb_tr_ep > 0 && ep >= comb_tr_ep) ? comb_tr_pct : 0;
+                    model.backward_l1_tr(batch_imgs.data(), tr_ws.data(), bN, master_rng, cp > 0 ? l1_Tcomb : 0, cp);
+                } else {
+                    model.backward_l1_tm_jr(batch_imgs.data(), tr_ws.data(), bN, master_rng, l1_Tjr, w_max_jr);
+                }
+                if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_jr)) model.accumulate_l1_swa();
+            }
+            if (is_jr) model.decay_l1_weights(64);
+            if (ep >= 2 || is_jr) model.accumulate_l1_swa();
+
+            double acc_1x = eval_g2(eval_pool, false, model.l1_swa_count > 0, 1);
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  [L1] Ep " << std::setw(2) << ep << (is_jr ? " [JR-TM]" : " [TR]")
+                      << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
+                      << " | 1x=" << acc_1x << "%"
+                      << " | stripped=" << (model.l1_compact_bytes() / 1048576.0) << " MB"
+                      << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;
+        }
+
+        double l1_val_1x = eval_g2(eval_pool, false, model.l1_swa_count > 0, 1);
+        double l1_val_tta = (tta_views > 1) ? eval_g2(eval_pool, false, model.l1_swa_count > 0, tta_views) : l1_val_1x;
+        std::cout << "[L1-DONE] EV 1x=" << std::fixed << std::setprecision(2) << l1_val_1x
+                  << "% / TTA(" << tta_views << "x)=" << l1_val_tta
+                  << "% | L1_Stripped=" << (model.l1_compact_bytes() / 1048576.0) << " MB\n" << std::flush;
+
+        if (g2_l2_epochs + g2_l2_jr_epochs <= 0) {
+            if (final_only && !val_pool.empty()) {
+                double te_1x = eval_g2(te_ds.items, false, model.l1_swa_count > 0, 1);
+                double te_tta = (tta_views > 1) ? eval_g2(te_ds.items, false, model.l1_swa_count > 0, tta_views) : te_1x;
+                std::cout << "[L1-TEST] TEST 1x=" << te_1x << "% / TTA(" << tta_views << "x)=" << te_tta << "%\n";
+            }
+            return 0;
+        }
+
+        // ==================== PHASE 2: GREEDY LAYER-2 TRAINING ====================
+        model.freeze_l1_and_init_l2();
+        const int l2_Tcomb = (gc.l1_T * gc.l1_skip_num / std::max(1, gc.l1_skip_den) + gc.l2_T) * std::max(1, comb_tr_mult);
+        const int l2_Tjr = l2_Tcomb;
+
+        for (int ep = 1; ep <= g2_l2_epochs + g2_l2_jr_epochs; ++ep) {
+            const bool is_jr = (ep > g2_l2_epochs);
+            if (ep == g2_l2_epochs + 1) {
+                if (jr_drop_den > 1) model.set_l2_drop(1U, static_cast<uint32_t>(jr_drop_den));
+                else model.set_l2_drop(0, 0);
+                if (jr_swa_mode == 1) model.reset_l2_swa(true);
+            }
+            for (int i = n_train - 1; i > 0; --i)
+                std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+
+            int cur_sh = is_jr ? std::max(1, max_shift - 1) : max_shift;
+            int cur_dg = is_jr ? (max_deg / 2) : max_deg;
+            int l2_cut = is_jr ? 2 : 3;
+            int tr_ok = 0;
+            const bool need_seed = (!is_jr) || (jr_drop_den > 1);
+            for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                int bN = std::min(batch_sz, n_train - b0);
+                for (int b = 0; b < bN; ++b) {
+                    aug_seeds[b] = master_rng.next_u64() | 1ULL;
+                    batch_seeds[b] = need_seed ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                    batch_cseeds[b] = l2_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                }
+                #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                for (int b = 0; b < bN; ++b) {
+                    FastRNG arng(aug_seeds[b]);
+                    batch_imgs[b] = augment_image(tr_ds.items[order[b0 + b]], arng, flip, cur_sh, cur_dg, jitter, zero_border);
+                    int pred = model.forward_full(batch_imgs[b], tr_ws[b], batch_seeds[b], false, l2_cut, batch_cseeds[b]);
+                    if (pred == batch_imgs[b].label) ++tr_ok;
+                }
+                if (!is_jr) {
+                    int cp = (ep >= 3) ? comb_tr_pct : 0;
+                    model.backward_l2_tr(batch_imgs.data(), tr_ws.data(), bN, master_rng, cp > 0 ? l2_Tcomb : 0, cp);
+                } else {
+                    model.backward_l2_tm_jr(batch_imgs.data(), tr_ws.data(), bN, master_rng, l2_Tjr, w_max_jr);
+                }
+                if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_jr)) model.accumulate_l2_swa();
+            }
+            if (is_jr) model.decay_l2_weights(64);
+            if (ep >= 2 || is_jr) model.accumulate_l2_swa();
+
+            double l2_solo = 0.0;
+            double acc_1x = eval_g2(eval_pool, true, model.l2_swa_count > 0, 1, &l2_solo);
+            double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  [L2] Ep " << std::setw(2) << ep << (is_jr ? " [JR-TM]" : " [TR]")
+                      << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
+                      << " | L2solo=" << l2_solo << "%"
+                      << " | L1+L2(1x)=" << acc_1x << "%"
+                      << " | TotStripped=" << ((model.l1_compact_bytes() + model.l2_compact_bytes()) / 1048576.0) << " MB"
+                      << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;
+        }
+
+        double l2_solo_1x = 0.0, l2_solo_tta = 0.0;
+        std::vector<int32_t> sc_ev, sc_te;
+        double full_1x = eval_g2(eval_pool, true, model.l2_swa_count > 0, 1, &l2_solo_1x);
+        double full_tta = (tta_views > 1)
+                        ? eval_g2(eval_pool, true, model.l2_swa_count > 0, tta_views, &l2_solo_tta, !save_val_scores_path.empty() ? &sc_ev : nullptr)
+                        : full_1x;
+        if (!save_val_scores_path.empty() && !sc_ev.empty()) save_score_table(save_val_scores_path, static_cast<int>(eval_pool.size()), gc.num_classes, sc_ev);
+
+        double te_1x = -1.0, te_tta = -1.0, te_l2_tta = -1.0;
+        if (final_only || val_pool.empty()) {
+            te_1x = eval_g2(te_ds.items, true, model.l2_swa_count > 0, 1);
+            te_tta = (tta_views > 1)
+                   ? eval_g2(te_ds.items, true, model.l2_swa_count > 0, tta_views, &te_l2_tta, !save_scores_path.empty() ? &sc_te : nullptr)
+                   : te_1x;
+            if (!save_scores_path.empty() && !sc_te.empty()) save_score_table(save_scores_path, static_cast<int>(te_ds.items.size()), gc.num_classes, sc_te);
+        }
+        std::cout << "\n[FINAL-GREEDY2] L1=" << std::fixed << std::setprecision(2) << l1_val_1x << "%/" << l1_val_tta
+                  << "% | L2solo=" << l2_solo_1x << "%/" << l2_solo_tta
+                  << "% | L1+L2 EV=" << full_1x << "%/" << full_tta
+                  << "% | TEST=" << te_1x << "%/" << te_tta
+                  << "% | Stripped=" << ((model.l1_compact_bytes() + model.l2_compact_bytes()) / 1048576.0)
+                  << " MB | PeakRSS=" << std::setprecision(1) << get_peak_rss_mb() << " MB\n";
         return 0;
     }
 
