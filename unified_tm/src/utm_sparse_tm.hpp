@@ -1,6 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <fstream>
+#include <stdexcept>
+#include <string>
 #include <vector>
 #include "utm_datasets.hpp"
 #include "utm_rng.hpp"
@@ -338,11 +341,27 @@ struct SparseFuzzyTM {
         return tot;
     }
 
+    size_t train_state_bytes() const {
+        return states.size() + W.size() * sizeof(int16_t);
+    }
+
     size_t compact_inference_bytes() const {
         // Honest byte count: (uint16_t feat + uint8_t depth) = 3B per active lit for D<=65535
         size_t lit_b = active_literals() * (D <= 65535 ? 3ULL : 5ULL) + static_cast<size_t>(K) * 2ULL;
         size_t w_b   = static_cast<size_t>(K) * num_classes;
         return lit_b + w_b;
+    }
+
+    void save_checkpoint(const std::string& path) const {
+        std::ofstream os(path, std::ios::binary);
+        if (!os) throw std::runtime_error("Cannot open sparse checkpoint: " + path);
+        int32_t hdr[4] = {num_classes, K, D, swa_count};
+        os.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        os.write(reinterpret_cast<const char*>(states.data()), states.size());
+        os.write(reinterpret_cast<const char*>(W.data()), W.size() * sizeof(int16_t));
+        os.write(reinterpret_cast<const char*>(bias.data()), bias.size() * sizeof(int32_t));
+        os.write(reinterpret_cast<const char*>(W_acc.data()), W_acc.size() * sizeof(int32_t));
+        os.write(reinterpret_cast<const char*>(bias_acc.data()), bias_acc.size() * sizeof(int64_t));
     }
 };
 

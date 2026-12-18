@@ -8,6 +8,7 @@
 #include <omp.h>
 #include <string>
 #include <vector>
+#include "utm_bench_diag.hpp"
 #include "utm_datasets.hpp"
 #include "utm_model.hpp"
 #include "utm_sparse_tm.hpp"
@@ -114,9 +115,13 @@ int main(int argc, char** argv) {
     std::string train_path, test_path;
     std::string preset = "base"; // tiny | small | base | large
     std::string save_path, save_tr_path, load_path, save_scores_path;
+    std::string save_scores_1x_path, save_val_scores_1x_path, save_val_scores_path;
+    std::string curve_csv_path, diag_json_path, rules_json_path, bench_json_path;
     std::vector<std::string> merge_paths;
 
     int val_split = 0;
+    double train_frac = 1.0;
+    int final_only = 0; // 1 = strict pre-fixed final round (no peak picking), evaluates val AND test separately
     int epochs = 10;
     int jr_epochs = 4;
     int recycle_ep = 0;
@@ -167,10 +172,19 @@ int main(int argc, char** argv) {
         else if (a == "--save-tr" && i + 1 < argc) save_tr_path = argv[++i];
         else if (a == "--load" && i + 1 < argc) load_path = argv[++i];
         else if (a == "--save-scores" && i + 1 < argc) save_scores_path = argv[++i];
+        else if (a == "--save-scores-1x" && i + 1 < argc) save_scores_1x_path = argv[++i];
+        else if (a == "--save-val-scores-1x" && i + 1 < argc) save_val_scores_1x_path = argv[++i];
+        else if (a == "--save-val-scores" && i + 1 < argc) save_val_scores_path = argv[++i];
+        else if (a == "--curve-csv" && i + 1 < argc) curve_csv_path = argv[++i];
+        else if (a == "--diag" && i + 1 < argc) diag_json_path = argv[++i];
+        else if (a == "--dump-rules" && i + 1 < argc) rules_json_path = argv[++i];
+        else if (a == "--bench-json" && i + 1 < argc) bench_json_path = argv[++i];
         else if (a == "--merge-scores") {
             while (i + 1 < argc && argv[i + 1][0] != '-') merge_paths.push_back(argv[++i]);
         }
         else if (a == "--val-split" && i + 1 < argc) val_split = std::stoi(argv[++i]);
+        else if (a == "--train-frac" && i + 1 < argc) train_frac = std::stod(argv[++i]);
+        else if (a == "--final-only" && i + 1 < argc) final_only = std::stoi(argv[++i]);
         else if (a == "--epochs" && i + 1 < argc) epochs = std::stoi(argv[++i]);
         else if (a == "--jr-epochs" && i + 1 < argc) jr_epochs = std::stoi(argv[++i]);
         else if (a == "--recycle-ep" && i + 1 < argc) recycle_ep = std::stoi(argv[++i]);
@@ -218,15 +232,25 @@ int main(int argc, char** argv) {
         auto tr_all = SparseDataset::load_utms(train_path);
         auto te_ds = SparseDataset::load_utms(test_path);
 
-        int n_train = tr_all.N;
-        const SparseDataset* eval_ds = &te_ds;
-        int eval_start = 0, eval_n = te_ds.N;
+        int n_train_full = tr_all.N;
+        int val_start = 0, val_n = 0;
         if (val_split > 0 && val_split < tr_all.N) {
-            n_train = tr_all.N - val_split;
-            eval_ds = &tr_all;
-            eval_start = n_train;
-            eval_n = val_split;
+            n_train_full = tr_all.N - val_split;
+            val_start = n_train_full;
+            val_n = val_split;
         }
+        std::vector<int> train_pool(n_train_full);
+        std::iota(train_pool.begin(), train_pool.end(), 0);
+        if (train_frac > 0.0 && train_frac < 0.9999) {
+            FastRNG srng(12345ULL);
+            for (int i = n_train_full - 1; i > 0; --i) std::swap(train_pool[i], train_pool[srng.bounded(static_cast<uint32_t>(i + 1))]);
+            int keep = std::max(tr_all.num_classes * 2, static_cast<int>(n_train_full * train_frac));
+            train_pool.resize(std::min(n_train_full, keep));
+        }
+        const int n_train = static_cast<int>(train_pool.size());
+        const SparseDataset* eval_ds = (val_n > 0 && !final_only) ? &tr_all : &te_ds;
+        int eval_start = (val_n > 0 && !final_only) ? val_start : 0;
+        int eval_n = (val_n > 0 && !final_only) ? val_n : te_ds.N;
 
         int K = clauses_ov > 0 ? clauses_ov : 400;
         int T = t_margin_ov > 0 ? t_margin_ov : 200;
@@ -241,41 +265,50 @@ int main(int argc, char** argv) {
                    d_den > 1 ? 1U : 0U, static_cast<uint32_t>(d_den),
                    sp_fdrop_den > 1 ? 1U : 0U, static_cast<uint32_t>(sp_fdrop_den));
 
-        std::cout << "[UTM-Sparse] N_tr=" << n_train << " N_ev=" << eval_n
+        std::cout << "[UTM-Sparse] N_tr=" << n_train << " N_val=" << val_n << " N_te=" << te_ds.N
                   << " D=" << tr_all.D << " cls=" << tr_all.num_classes
                   << " K=" << K << " T=" << T << " S=" << S << " L=" << max_inc
                   << " cap=" << sp_grade_cap << " mm=" << sp_min_match
                   << " drop=1/" << d_den << " fdrop=1/" << sp_fdrop_den << "\n" << std::flush;
 
-        std::vector<int> order(n_train);
-        std::iota(order.begin(), order.end(), 0);
+        std::vector<int> order = train_pool;
         SparseFuzzyTM::Workspace ws;
         std::vector<SparseFuzzyTM::Workspace> ev_ws(threads);
 
-        auto eval_sparse = [&](bool use_swa, std::vector<int32_t>* sc_out = nullptr) -> double {
+        auto eval_sparse_ds = [&](const SparseDataset& ds, int start, int cnt, bool use_swa,
+                                  std::vector<int32_t>* sc_out = nullptr) -> double {
             int ok = 0;
-            if (sc_out) sc_out->assign(static_cast<size_t>(eval_n) * eval_ds->num_classes, 0);
+            if (sc_out) sc_out->assign(static_cast<size_t>(cnt) * ds.num_classes, 0);
             #pragma omp parallel for reduction(+:ok) schedule(static)
-            for (int i = 0; i < eval_n; ++i) {
+            for (int i = 0; i < cnt; ++i) {
                 int tid = omp_get_thread_num();
-                int idx = eval_start + i;
-                int64_t p0 = eval_ds->indptr[idx], p1 = eval_ds->indptr[idx + 1];
-                int pred = model.forward(eval_ds->indices.data() + p0, static_cast<int>(p1 - p0),
+                int idx = start + i;
+                int64_t p0 = ds.indptr[idx], p1 = ds.indptr[idx + 1];
+                int pred = model.forward(ds.indices.data() + p0, static_cast<int>(p1 - p0),
                                          ev_ws[tid], 0ULL, use_swa);
-                if (pred == eval_ds->labels[idx]) ++ok;
+                if (pred == ds.labels[idx]) ++ok;
                 if (sc_out) {
-                    for (int y = 0; y < eval_ds->num_classes; ++y)
-                        (*sc_out)[static_cast<size_t>(i) * eval_ds->num_classes + y] = ev_ws[tid].scores[y];
+                    for (int y = 0; y < ds.num_classes; ++y)
+                        (*sc_out)[static_cast<size_t>(i) * ds.num_classes + y] = ev_ws[tid].scores[y];
                 }
             }
-            return 100.0 * ok / std::max(1, eval_n);
+            return 100.0 * ok / std::max(1, cnt);
         };
+
+        std::ofstream curve_os;
+        if (!curve_csv_path.empty()) {
+            curve_os.open(curve_csv_path);
+            curve_os << "epoch,phase,train_eval_1x,val_1x,test_1x,elapsed_s,stripped_mb\n";
+        }
+        const int tr_eval_n = std::min(2000, n_train);
 
         double best_acc = 0.0;
         std::vector<int32_t> best_scores;
+        double total_train_s = 0.0;
         auto t0 = std::chrono::steady_clock::now();
 
         for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
+            auto tep0 = std::chrono::steady_clock::now();
             bool is_jr = (ep > epochs);
             if (ep == epochs + 1) {
                 model.reset_swa();
@@ -295,15 +328,27 @@ int main(int argc, char** argv) {
             if (is_jr) model.decay_weights(24);
             else model.decay_weights(64);
             if (ep >= std::max(1, epochs / 2) || is_jr) model.accumulate_swa();
+            total_train_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tep0).count();
+
+            const bool use_swa_now = (model.swa_count > 0);
+            if (curve_os.is_open()) {
+                double tr_ev = eval_sparse_ds(tr_all, 0, tr_eval_n, use_swa_now);
+                double val_ev = (val_n > 0) ? eval_sparse_ds(tr_all, val_start, val_n, use_swa_now) : -1.0;
+                double te_ev = eval_sparse_ds(te_ds, 0, te_ds.N, use_swa_now);
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                curve_os << ep << "," << (is_jr ? "JR" : "TR") << "," << std::fixed << std::setprecision(4)
+                         << tr_ev << "," << val_ev << "," << te_ev << "," << el << ","
+                         << (model.compact_inference_bytes() / 1048576.0) << "\n" << std::flush;
+            }
 
             if (ep == 1 || ep == epochs || ep == epochs + jr_epochs || (ep % 5 == 0)) {
-                double acc_raw = eval_sparse(false);
+                double acc_raw = eval_sparse_ds(*eval_ds, eval_start, eval_n, false);
                 std::vector<int32_t> sc;
-                double acc_swa = eval_sparse(true, save_scores_path.empty() ? nullptr : &sc);
+                double acc_swa = eval_sparse_ds(*eval_ds, eval_start, eval_n, true, (!final_only && !save_scores_path.empty()) ? &sc : nullptr);
                 double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 if (acc_swa >= best_acc) {
                     best_acc = acc_swa;
-                    if (!save_scores_path.empty()) best_scores = sc;
+                    if (!final_only && !save_scores_path.empty()) best_scores = sc;
                 }
                 std::cout << "  Ep " << std::setw(2) << ep << (is_jr ? " [JR]" : " [TR]")
                           << " | raw=" << std::fixed << std::setprecision(2) << acc_raw << "%"
@@ -313,10 +358,45 @@ int main(int argc, char** argv) {
                           << " | " << elapsed << "s\n" << std::flush;
             }
         }
-        std::cout << "Best SWA Acc: " << std::fixed << std::setprecision(2) << best_acc
-                  << "% | Compact Inference: " << std::setprecision(1) << (model.compact_inference_bytes() / 1024.0) << " KB\n";
-        if (!save_scores_path.empty() && !best_scores.empty()) {
-            save_score_table(save_scores_path, eval_n, eval_ds->num_classes, best_scores);
+
+        if (!save_path.empty()) model.save_checkpoint(save_path);
+
+        if (final_only) {
+            std::vector<int32_t> sc_val, sc_te;
+            double val_acc = (val_n > 0) ? eval_sparse_ds(tr_all, val_start, val_n, true, &sc_val) : -1.0;
+            auto ti0 = std::chrono::steady_clock::now();
+            double te_acc = eval_sparse_ds(te_ds, 0, te_ds.N, true, &sc_te);
+            double inf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ti0).count();
+            if (!save_val_scores_1x_path.empty() && !sc_val.empty()) save_score_table(save_val_scores_1x_path, val_n, tr_all.num_classes, sc_val);
+            if (!save_scores_1x_path.empty()) save_score_table(save_scores_1x_path, te_ds.N, te_ds.num_classes, sc_te);
+            if (!save_scores_path.empty()) save_score_table(save_scores_path, te_ds.N, te_ds.num_classes, sc_te);
+            write_sparse_diagnostics_and_rules(diag_json_path, rules_json_path, model, te_ds, 0, te_ds.N, true);
+            if (!bench_json_path.empty()) {
+                std::ofstream bos(bench_json_path);
+                int tot_ep = std::max(1, epochs + jr_epochs);
+                bos << std::fixed << std::setprecision(4)
+                    << "{\n"
+                    << "  \"task\": \"sparse\", \"seed\": " << seed << ", \"threads\": " << threads << ",\n"
+                    << "  \"n_train\": " << n_train << ", \"n_val\": " << val_n << ", \"n_test\": " << te_ds.N << ",\n"
+                    << "  \"K\": " << model.K << ", \"avg_lits\": " << (static_cast<double>(model.active_literals()) / std::max(1, model.K)) << ",\n"
+                    << "  \"train_ta_bytes\": " << model.train_state_bytes() << ",\n"
+                    << "  \"stripped_bytes\": " << model.compact_inference_bytes() << ",\n"
+                    << "  \"stripped_bits\": " << (model.compact_inference_bytes() * 8ULL) << ",\n"
+                    << "  \"total_train_s\": " << total_train_s << ", \"sec_per_ep\": " << (total_train_s / tot_ep) << ",\n"
+                    << "  \"peak_rss_mb\": " << get_peak_rss_mb() << ",\n"
+                    << "  \"val_1x\": " << val_acc << ", \"test_1x\": " << te_acc << ",\n"
+                    << "  \"inf_1x_s\": " << inf_s << ", \"inf_1x_ips\": " << (te_ds.N / std::max(1e-6, inf_s))
+                    << ", \"inf_1x_ms\": " << (1000.0 * inf_s / std::max(1, te_ds.N)) << "\n}\n";
+            }
+            std::cout << "[FINAL] val=" << std::fixed << std::setprecision(2) << val_acc
+                      << "% | test=" << te_acc << "% | stripped=" << std::setprecision(1)
+                      << (model.compact_inference_bytes() / 1024.0) << " KB | PeakRSS=" << get_peak_rss_mb() << " MB\n";
+        } else {
+            std::cout << "Best SWA Acc: " << std::fixed << std::setprecision(2) << best_acc
+                      << "% | Compact Inference: " << std::setprecision(1) << (model.compact_inference_bytes() / 1024.0) << " KB\n";
+            if (!save_scores_path.empty() && !best_scores.empty()) {
+                save_score_table(save_scores_path, eval_n, eval_ds->num_classes, best_scores);
+            }
         }
         return 0;
     }
@@ -325,14 +405,24 @@ int main(int argc, char** argv) {
     auto tr_ds = ImageDataset::load_utmi(train_path);
     auto te_ds = ImageDataset::load_utmi(test_path);
 
-    int n_train = static_cast<int>(tr_ds.items.size());
-    std::vector<Image> eval_pool;
-    if (val_split > 0 && val_split < n_train) {
-        eval_pool.assign(tr_ds.items.end() - val_split, tr_ds.items.end());
-        n_train -= val_split;
-    } else {
-        eval_pool = te_ds.items;
+    int n_train_full = static_cast<int>(tr_ds.items.size());
+    std::vector<Image> val_pool;
+    if (val_split > 0 && val_split < n_train_full) {
+        val_pool.assign(tr_ds.items.end() - val_split, tr_ds.items.end());
+        n_train_full -= val_split;
     }
+    std::vector<int> train_indices(n_train_full);
+    std::iota(train_indices.begin(), train_indices.end(), 0);
+    if (train_frac > 0.0 && train_frac < 0.9999) {
+        FastRNG srng(12345ULL);
+        for (int i = n_train_full - 1; i > 0; --i) {
+            std::swap(train_indices[i], train_indices[srng.bounded(static_cast<uint32_t>(i + 1))]);
+        }
+        int keep = std::max(tr_ds.num_classes * 2, static_cast<int>(n_train_full * train_frac));
+        train_indices.resize(std::min(n_train_full, keep));
+    }
+    const int n_train = static_cast<int>(train_indices.size());
+    const std::vector<Image>& eval_pool = (!val_pool.empty()) ? val_pool : te_ds.items;
     const int n_eval = static_cast<int>(eval_pool.size());
     const bool is_gray = (tr_ds.C == 1);
     const bool flip = (allow_flip >= 0) ? (allow_flip != 0) : (!is_gray);
@@ -406,8 +496,7 @@ int main(int argc, char** argv) {
               << " | aug(flip=" << flip << ",sh=" << max_shift << ",deg=" << max_deg << ",jit=" << jitter << ",cut=" << cutout << ")"
               << " | subspace=" << cfg.use_subspace_routing << " | threads=" << threads << "\n" << std::flush;
 
-    std::vector<int> order(n_train);
-    std::iota(order.begin(), order.end(), 0);
+    std::vector<int> order = train_indices;
     FastRNG master_rng(seed + 1337ULL);
 
     const int batch_sz = (batch_ov > 0) ? batch_ov : std::max(16, threads * 8);
@@ -416,16 +505,19 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> batch_seeds(batch_sz), batch_cseeds(batch_sz);
     std::vector<UnifiedVisionTM::Workspace> ev_ws(threads);
 
-    auto eval_vision = [&](bool use_swa, int views, std::vector<int32_t>* sc_out = nullptr, double* top5_out = nullptr) -> double {
+    auto eval_vision_pool = [&](const std::vector<Image>& pool, bool use_swa, int views,
+                                std::vector<int32_t>* sc_out = nullptr, double* top5_out = nullptr) -> double {
+        if (pool.empty()) return -1.0;
         if (use_swa) model.prepare_swa_weights();
+        const int np = static_cast<int>(pool.size());
         int ok = 0, ok5 = 0;
-        if (sc_out) sc_out->assign(static_cast<size_t>(n_eval) * cfg.num_classes, 0);
+        if (sc_out) sc_out->assign(static_cast<size_t>(np) * cfg.num_classes, 0);
         #pragma omp parallel for reduction(+:ok,ok5) schedule(static)
-        for (int i = 0; i < n_eval; ++i) {
+        for (int i = 0; i < np; ++i) {
             int tid = omp_get_thread_num();
             std::vector<int32_t> row_sc;
-            int pred = model.forward_tta(eval_pool[i], ev_ws[tid], use_swa, views, flip, zero_border, &row_sc);
-            int lbl = eval_pool[i].label;
+            int pred = model.forward_tta(pool[i], ev_ws[tid], use_swa, views, flip, zero_border, &row_sc);
+            int lbl = pool[i].label;
             if (pred == lbl) ++ok;
             if (top5_out && cfg.num_classes >= 20) {
                 int higher = 0;
@@ -437,14 +529,30 @@ int main(int argc, char** argv) {
                 std::copy(row_sc.begin(), row_sc.end(), sc_out->data() + static_cast<size_t>(i) * cfg.num_classes);
             }
         }
-        if (top5_out) *top5_out = 100.0 * ok5 / std::max(1, n_eval);
-        return 100.0 * ok / std::max(1, n_eval);
+        if (top5_out) *top5_out = 100.0 * ok5 / std::max(1, np);
+        return 100.0 * ok / std::max(1, np);
+    };
+    auto eval_vision = [&](bool use_swa, int views, std::vector<int32_t>* sc_out = nullptr, double* top5_out = nullptr) -> double {
+        return eval_vision_pool(eval_pool, use_swa, views, sc_out, top5_out);
     };
 
+    // Deterministic train-eval subset (2000 images, eval mode = no augmentation/dropout) for learning curves
+    std::vector<Image> tr_eval_sub;
+    std::ofstream curve_os;
+    if (!curve_csv_path.empty()) {
+        curve_os.open(curve_csv_path);
+        curve_os << "epoch,phase,train_eval_1x,val_1x,test_1x,elapsed_s,stripped_mb\n";
+        int nsub = std::min(2000, n_train);
+        tr_eval_sub.reserve(nsub);
+        for (int i = 0; i < nsub; ++i) tr_eval_sub.push_back(tr_ds.items[train_indices[i]]);
+    }
+
     auto t0 = std::chrono::steady_clock::now();
+    double total_train_s = 0.0;
     double best_1x = 0.0;
 
     for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
+        auto tep0 = std::chrono::steady_clock::now();
         const bool is_jr = (ep > epochs);
         if (ep == epochs + 1) {
             if (jr_drop_den > 1) model.set_drop(1U, static_cast<uint32_t>(jr_drop_den));
@@ -498,32 +606,109 @@ int main(int argc, char** argv) {
         }
         if (is_jr) model.decay_weights(64);
         if (ep >= 2 || is_jr) model.accumulate_swa();
+        total_train_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tep0).count();
+
         if (ep == epochs && !save_tr_path.empty()) {
             model.save_checkpoint(save_tr_path);
         }
 
-        // Always report 1x (no-TTA) Top-1 (and Top-5 for >=20 classes); evaluate TTA at final epoch
+        // Always report 1x (no-TTA) Top-1 on eval_pool (val if val_split>0 else test)
+        const bool swa_now = (model.joint_swa_count > 0);
         double ep_top5 = 0.0;
-        double acc_1x = eval_vision(model.joint_swa_count > 0, 1, nullptr, cfg.num_classes >= 20 ? &ep_top5 : nullptr);
+        double acc_1x = eval_vision(swa_now, 1, nullptr, cfg.num_classes >= 20 ? &ep_top5 : nullptr);
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (curve_os.is_open()) {
+            double tr_ev = eval_vision_pool(tr_eval_sub, swa_now, 1);
+            double val_ev = !val_pool.empty() ? acc_1x : -1.0;
+            double te_ev = !val_pool.empty() ? eval_vision_pool(te_ds.items, swa_now, 1) : acc_1x;
+            curve_os << ep << "," << (is_jr ? "JR" : "TR") << "," << std::fixed << std::setprecision(4)
+                     << tr_ev << "," << val_ev << "," << te_ev << "," << elapsed << ","
+                     << (model.compact_inference_bytes() / 1048576.0) << "\n" << std::flush;
+        }
         std::cout << "  Ep " << std::setw(2) << ep << (is_jr ? " [JR]" : " [TR]")
                   << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
                   << " | 1x=" << acc_1x << "%";
         if (is_jr && eval_tta_jr > 0 && tta_views > 1 && ((ep - epochs) % eval_tta_jr == 0)) {
-            double jr_tta = eval_vision(model.joint_swa_count > 0, tta_views);
+            double jr_tta = eval_vision(swa_now, tta_views);
             std::cout << " | " << tta_views << "x=" << jr_tta << "%";
         }
         if (cfg.num_classes >= 20) std::cout << " (Top5=" << ep_top5 << "%)";
         std::cout << " | stripped=" << (model.compact_inference_bytes() / 1048576.0) << " MB"
                   << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;
 
-        if (acc_1x > best_1x) {
+        if (!final_only && acc_1x > best_1x) {
             best_1x = acc_1x;
             if (!save_path.empty() && !(jr_swa_mode == 1 && is_jr)) model.save_checkpoint(save_path);
         }
     }
 
-    // For equal-weight JR-SWA, always keep the complete averaged SWA trajectory rather than rolling back early
+    if (final_only) {
+        if (!save_path.empty() && (epochs + jr_epochs) > 0) model.save_checkpoint(save_path);
+        const bool swa_fin = (model.joint_swa_count > 0);
+        if (swa_fin) model.prepare_swa_weights();
+
+        // Separate held-out Validation evaluation (1x & TTA)
+        double val_1x = -1.0, val_tta = -1.0, val_top5_1x = 0.0, val_top5_tta = 0.0;
+        std::vector<int32_t> vsc_1x, vsc_tta;
+        if (!val_pool.empty()) {
+            val_1x = eval_vision_pool(val_pool, swa_fin, 1, !save_val_scores_1x_path.empty() ? &vsc_1x : nullptr, &val_top5_1x);
+            val_tta = (tta_views > 1)
+                    ? eval_vision_pool(val_pool, swa_fin, tta_views, !save_val_scores_path.empty() ? &vsc_tta : nullptr, &val_top5_tta)
+                    : val_1x;
+            if (!save_val_scores_1x_path.empty()) save_score_table(save_val_scores_1x_path, static_cast<int>(val_pool.size()), cfg.num_classes, vsc_1x);
+            if (!save_val_scores_path.empty()) save_score_table(save_val_scores_path, static_cast<int>(val_pool.size()), cfg.num_classes, tta_views > 1 ? vsc_tta : vsc_1x);
+        }
+
+        // Strict single-shot Test evaluation (1x & TTA) with exact timing
+        std::vector<int32_t> tsc_1x, tsc_tta;
+        double te_top5_1x = 0.0, te_top5_tta = 0.0;
+        auto ti1 = std::chrono::steady_clock::now();
+        double te_1x = eval_vision_pool(te_ds.items, swa_fin, 1, (!save_scores_1x_path.empty() || (tta_views <= 1 && !save_scores_path.empty())) ? &tsc_1x : nullptr, &te_top5_1x);
+        double inf_1x_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ti1).count();
+        double te_tta = te_1x, inf_tta_s = inf_1x_s;
+        if (tta_views > 1) {
+            auto ti2 = std::chrono::steady_clock::now();
+            te_tta = eval_vision_pool(te_ds.items, swa_fin, tta_views, !save_scores_path.empty() ? &tsc_tta : nullptr, &te_top5_tta);
+            inf_tta_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ti2).count();
+        }
+        const int n_te = static_cast<int>(te_ds.items.size());
+        if (!save_scores_1x_path.empty()) save_score_table(save_scores_1x_path, n_te, cfg.num_classes, tsc_1x);
+        if (!save_scores_path.empty()) save_score_table(save_scores_path, n_te, cfg.num_classes, tta_views > 1 ? tsc_tta : tsc_1x);
+
+        if (!diag_json_path.empty()) write_vision_diagnostics_json(diag_json_path, model, te_ds.items, swa_fin, threads);
+        if (!rules_json_path.empty()) dump_vision_rules_json(rules_json_path, model, te_ds.items, swa_fin, std::min(10, cfg.num_classes), 2);
+
+        if (!bench_json_path.empty()) {
+            std::ofstream bos(bench_json_path);
+            int tot_ep = std::max(1, epochs + jr_epochs);
+            bos << std::fixed << std::setprecision(4)
+                << "{\n"
+                << "  \"task\": \"vision\", \"seed\": " << seed << ", \"threads\": " << threads << ",\n"
+                << "  \"n_train\": " << n_train << ", \"n_val\": " << val_pool.size() << ", \"n_test\": " << n_te << ",\n"
+                << "  \"K\": " << model.total_clauses() << ", \"avg_lits\": " << vision_avg_lits(model) << ",\n"
+                << "  \"train_ta_bytes\": " << model.train_state_bytes() << ",\n"
+                << "  \"stripped_bytes\": " << model.compact_inference_bytes() << ",\n"
+                << "  \"stripped_bits\": " << (model.compact_inference_bytes() * 8ULL) << ",\n"
+                << "  \"total_train_s\": " << total_train_s << ", \"sec_per_ep\": " << (total_train_s / tot_ep) << ",\n"
+                << "  \"peak_rss_mb\": " << get_peak_rss_mb() << ",\n"
+                << "  \"tta_views\": " << tta_views << ",\n"
+                << "  \"val_1x\": " << val_1x << ", \"val_tta\": " << val_tta << ",\n"
+                << "  \"test_1x\": " << te_1x << ", \"test_tta\": " << te_tta << ",\n"
+                << "  \"test_top5_1x\": " << te_top5_1x << ", \"test_top5_tta\": " << te_top5_tta << ",\n"
+                << "  \"inf_1x_s\": " << inf_1x_s << ", \"inf_1x_ips\": " << (n_te / std::max(1e-6, inf_1x_s))
+                << ", \"inf_1x_ms\": " << (1000.0 * inf_1x_s / std::max(1, n_te)) << ",\n"
+                << "  \"inf_tta_s\": " << inf_tta_s << ", \"inf_tta_ips\": " << (n_te / std::max(1e-6, inf_tta_s))
+                << ", \"inf_tta_ms\": " << (1000.0 * inf_tta_s / std::max(1, n_te)) << "\n}\n";
+        }
+
+        std::cout << "\n[FINAL] VAL 1x=" << std::fixed << std::setprecision(2) << val_1x << "% / TTA(" << tta_views << "x)=" << val_tta
+                  << "% | TEST 1x=" << te_1x << "% / TTA(" << tta_views << "x)=" << te_tta << "%"
+                  << " | K=" << model.total_clauses() << " | Stripped=" << (model.compact_inference_bytes() / 1048576.0)
+                  << " MB | PeakRSS=" << std::setprecision(1) << get_peak_rss_mb() << " MB\n";
+        return 0;
+    }
+
+    // Legacy non-final-only mode
     if (!save_path.empty() && jr_swa_mode == 1 && jr_epochs > 0) {
         model.save_checkpoint(save_path);
     } else if (!save_path.empty() && (epochs + jr_epochs) > 0) {
