@@ -71,8 +71,8 @@ struct ChannelPlane {
         sW = (W + 1) / 2;
         G = sH * sW;
         stride_mode = 2;
-        pad_before = sW;
-        const int pad_after = sW + 64;
+        pad_before = 2 * sW;
+        const int pad_after = 2 * sW + 64;
         plane_stride = ((pad_before + G + pad_after + 63) & ~63) | 64;
         const size_t par_sz = static_cast<size_t>(2 * C) * plane_stride;
         const size_t total = 4 * par_sz;
@@ -305,8 +305,8 @@ struct ConvPatchHeadTM {
 
         // Precompute exact byte offsets into ChannelPlane (or loc_plane) for every literal [0..2*D_total)!
         const int G_plane = sH * sW;
-        const int pad_before = (stride == 1) ? (2 * W_in) : sW;
-        const int pad_after  = (stride == 1) ? (2 * W_in + 64) : (sW + 64);
+        const int pad_before = (stride == 1) ? (2 * W_in) : (2 * sW);
+        const int pad_after  = (stride == 1) ? (2 * W_in + 64) : (2 * sW + 64);
         const int ps = ((pad_before + G_plane + pad_after + 63) & ~63) | 64;
         const int par_sz = 2 * C_in * ps;
         const int half_k = K_patch / 2;
@@ -344,9 +344,19 @@ struct ConvPatchHeadTM {
         }
     }
 
+    // Pure-integer Q4 Exponential Moving Average (alpha = 1/8): smooth from Ep 2, decays stale early weights!
     void accumulate_swa() {
-        for (size_t i = 0; i < W.size(); ++i) W_acc[i] += W[i];
-        for (int y = 0; y < num_classes; ++y) bias_acc[y] += bias[y];
+        if (swa_count == 0) {
+            for (size_t i = 0; i < W.size(); ++i) W_acc[i] = static_cast<int32_t>(W[i]) << 4;
+            for (int y = 0; y < num_classes; ++y) bias_acc[y] = static_cast<int64_t>(bias[y]) << 4;
+        } else {
+            for (size_t i = 0; i < W.size(); ++i) {
+                W_acc[i] += (((static_cast<int32_t>(W[i]) << 4) - W_acc[i]) >> 3);
+            }
+            for (int y = 0; y < num_classes; ++y) {
+                bias_acc[y] += (((static_cast<int64_t>(bias[y]) << 4) - bias_acc[y]) >> 3);
+            }
+        }
         ++swa_count;
     }
 
@@ -354,16 +364,15 @@ struct ConvPatchHeadTM {
         if (swa_count <= 0) return;
         W_swa.resize(W.size());
         bias_swa.resize(num_classes);
-        const int sc = swa_count;
         int mx = 0;
         for (size_t i = 0; i < W.size(); ++i) {
-            int16_t v = static_cast<int16_t>(W_acc[i] / sc);
+            int16_t v = static_cast<int16_t>((W_acc[i] + 8) >> 4);
             W_swa[i] = v;
             int av = v < 0 ? -v : v;
             if (av > mx) mx = av;
         }
         if (mx > cur_w_max) cur_w_max = mx;
-        for (int y = 0; y < num_classes; ++y) bias_swa[y] = static_cast<int32_t>(bias_acc[y] / sc);
+        for (int y = 0; y < num_classes; ++y) bias_swa[y] = static_cast<int32_t>((bias_acc[y] + 8) >> 4);
     }
 
     void reset_swa() {
@@ -455,7 +464,7 @@ struct ConvPatchHeadTM {
         const bool use_swa_snap = swa_on && (W_swa.size() == W.size());
         cache.class_scores.assign(C_PAD, 0);
         for (int y = 0; y < num_classes; ++y) {
-            cache.class_scores[y] = use_swa_snap ? bias_swa[y] : (swa_on ? static_cast<int>(bias_acc[y] / swa_count) : bias[y]);
+            cache.class_scores[y] = use_swa_snap ? bias_swa[y] : (swa_on ? static_cast<int>((bias_acc[y] + 8) >> 4) : bias[y]);
         }
 
         if (!swa_on || use_swa_snap) {
@@ -534,7 +543,6 @@ struct ConvPatchHeadTM {
                 }
             }
         } else {
-            const int sc = swa_count;
             for (int k : cache.active_clauses) {
                 const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
                 const int32_t* wb = W_acc.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
@@ -542,7 +550,7 @@ struct ConvPatchHeadTM {
                     int a = qv[q];
                     if (a == 0) continue;
                     const int32_t* wr = wb + static_cast<size_t>(q) * C_PAD;
-                    for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * static_cast<int>(wr[y] / sc);
+                    for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * static_cast<int>((wr[y] + 8) >> 4);
                 }
             }
         }
@@ -784,17 +792,25 @@ struct FlatPyrHeadTM {
     }
 
     void accumulate_swa() {
-        for (size_t i = 0; i < W.size(); ++i) W_acc[i] += W[i];
-        for (int y = 0; y < num_classes; ++y) bias_acc[y] += bias[y];
+        if (swa_count == 0) {
+            for (size_t i = 0; i < W.size(); ++i) W_acc[i] = static_cast<int32_t>(W[i]) << 4;
+            for (int y = 0; y < num_classes; ++y) bias_acc[y] = static_cast<int64_t>(bias[y]) << 4;
+        } else {
+            for (size_t i = 0; i < W.size(); ++i) {
+                W_acc[i] += (((static_cast<int32_t>(W[i]) << 4) - W_acc[i]) >> 3);
+            }
+            for (int y = 0; y < num_classes; ++y) {
+                bias_acc[y] += (((static_cast<int64_t>(bias[y]) << 4) - bias_acc[y]) >> 3);
+            }
+        }
         ++swa_count;
     }
     void prepare_swa_weights() {
         if (swa_count <= 0) return;
         W_swa.resize(W.size());
         bias_swa.resize(num_classes);
-        const int sc = swa_count;
-        for (size_t i = 0; i < W.size(); ++i) W_swa[i] = static_cast<int16_t>(W_acc[i] / sc);
-        for (int y = 0; y < num_classes; ++y) bias_swa[y] = static_cast<int32_t>(bias_acc[y] / sc);
+        for (size_t i = 0; i < W.size(); ++i) W_swa[i] = static_cast<int16_t>((W_acc[i] + 8) >> 4);
+        for (int y = 0; y < num_classes; ++y) bias_swa[y] = static_cast<int32_t>((bias_acc[y] + 8) >> 4);
     }
     void reset_swa() {
         std::fill(W_acc.begin(), W_acc.end(), 0);
@@ -884,7 +900,7 @@ struct FlatPyrHeadTM {
         const bool use_swa_snap = swa_on && (W_swa.size() == W.size());
         cache.class_scores.assign(C_PAD, 0);
         for (int y = 0; y < num_classes; ++y) {
-            cache.class_scores[y] = use_swa_snap ? bias_swa[y] : (swa_on ? static_cast<int>(bias_acc[y] / swa_count) : bias[y]);
+            cache.class_scores[y] = use_swa_snap ? bias_swa[y] : (swa_on ? static_cast<int>((bias_acc[y] + 8) >> 4) : bias[y]);
         }
         if (!swa_on || use_swa_snap) {
             const int16_t* w_base = use_swa_snap ? W_swa.data() : W.data();
@@ -905,11 +921,10 @@ struct FlatPyrHeadTM {
                 }
             }
         } else {
-            const int sc = swa_count;
             for (int k : cache.active_clauses) {
                 int a = cache.act[k];
                 const int32_t* wr = W_acc.data() + static_cast<size_t>(k) * C_PAD;
-                for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * static_cast<int>(wr[y] / sc);
+                for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * static_cast<int>((wr[y] + 8) >> 4);
             }
         }
         int best_y = 0;

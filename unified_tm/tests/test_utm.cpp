@@ -153,11 +153,13 @@ static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int stride, int 
 
 static void test_avx2_early_exit_bit_exact() {
     test_avx2_plane_bit_exact_geom(32, 32, 64, 2, 1, 2025);
+    test_avx2_plane_bit_exact_geom(32, 32, 64, 2, 2, 2030);
     test_avx2_plane_bit_exact_geom(28, 28, 48, 2, 1, 2026);
+    test_avx2_plane_bit_exact_geom(28, 28, 48, 2, 2, 2031);
     test_avx2_plane_bit_exact_geom(16, 16, 64, 1, 1, 2027);
     test_avx2_plane_bit_exact_geom(16, 16, 64, 1, 2, 2028);
     test_avx2_plane_bit_exact_geom(8,   8, 64, 1, 2, 2029);
-    std::cout << "[PASS] test_avx2_early_exit_bit_exact (all 5 stride/dil geometries bit-exact!)\n";
+    std::cout << "[PASS] test_avx2_early_exit_bit_exact (all 7 stride/dil geometries bit-exact!)\n";
 }
 
 static void test_sparse_fuzzy_tm_noisy_synthetic() {

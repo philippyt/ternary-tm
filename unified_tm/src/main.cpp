@@ -326,22 +326,22 @@ int main(int argc, char** argv) {
     cfg.use_subspace_routing = (subspace_ov != 0);
 
     if (preset == "tiny") {
-        cfg.hires_clauses = 1000; cfg.mid_clauses = 1500; cfg.coarse_clauses = 1500;
-        cfg.wide_clauses = 1000;  cfg.pyr_clauses = 1000; cfg.T_margin = 1600;
+        cfg.hires_clauses = 1200; cfg.hires2_clauses = 1200; cfg.mid_clauses = 1200;
+        cfg.coarse_clauses = 1000; cfg.wide_clauses = 700;   cfg.pyr_clauses = 700;  cfg.T_margin = 1600;
     } else if (preset == "small") {
-        cfg.hires_clauses = 2500; cfg.mid_clauses = 3500; cfg.coarse_clauses = 3500;
-        cfg.wide_clauses = 2500;  cfg.pyr_clauses = 2000; cfg.T_margin = 2600;
+        cfg.hires_clauses = 2800; cfg.hires2_clauses = 2800; cfg.mid_clauses = 2800;
+        cfg.coarse_clauses = 2400; cfg.wide_clauses = 1600;  cfg.pyr_clauses = 1600; cfg.T_margin = 2600;
     } else if (preset == "large") {
-        cfg.hires_clauses = 8000; cfg.mid_clauses = 10000; cfg.coarse_clauses = 10000;
-        cfg.wide_clauses = 8000;  cfg.pyr_clauses = 10000; cfg.T_margin = 5200;
-    } else { // base (~27k clauses)
-        cfg.hires_clauses = 5000; cfg.mid_clauses = 6000; cfg.coarse_clauses = 6000;
-        cfg.wide_clauses = 4000;  cfg.pyr_clauses = 6000; cfg.T_margin = 4000;
+        cfg.hires_clauses = 9000; cfg.hires2_clauses = 9000; cfg.mid_clauses = 9000;
+        cfg.coarse_clauses = 8000; cfg.wide_clauses = 5000;  cfg.pyr_clauses = 6000; cfg.T_margin = 5200;
+    } else { // base (~27k clauses, balanced toward sharp full-res hires + hires_d2!)
+        cfg.hires_clauses = 5500; cfg.hires2_clauses = 5500; cfg.mid_clauses = 5500;
+        cfg.coarse_clauses = 4500; cfg.wide_clauses = 3000;  cfg.pyr_clauses = 3000; cfg.T_margin = 4000;
     }
     if (clauses_ov > 0) {
-        // Scale heads proportionally to requested total clauses
-        double r = static_cast<double>(clauses_ov) / std::max(1, cfg.hires_clauses + cfg.mid_clauses + cfg.coarse_clauses + cfg.wide_clauses + cfg.pyr_clauses);
+        double r = static_cast<double>(clauses_ov) / std::max(1, cfg.hires_clauses + cfg.hires2_clauses + cfg.mid_clauses + cfg.coarse_clauses + cfg.wide_clauses + cfg.pyr_clauses);
         cfg.hires_clauses  = std::max(cfg.num_classes * 2, static_cast<int>(cfg.hires_clauses * r));
+        cfg.hires2_clauses = std::max(cfg.num_classes * 2, static_cast<int>(cfg.hires2_clauses * r));
         cfg.mid_clauses    = std::max(cfg.num_classes * 2, static_cast<int>(cfg.mid_clauses * r));
         cfg.coarse_clauses = std::max(cfg.num_classes * 2, static_cast<int>(cfg.coarse_clauses * r));
         cfg.wide_clauses   = std::max(cfg.num_classes * 2, static_cast<int>(cfg.wide_clauses * r));
@@ -403,15 +403,14 @@ int main(int argc, char** argv) {
         return 100.0 * ok / std::max(1, n_eval);
     };
 
-    const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 3);
+    const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 10);
     auto t0 = std::chrono::steady_clock::now();
     double best_1x = 0.0;
 
     for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
         const bool is_jr = (ep > epochs);
         if (ep == epochs + 1) {
-            model.reset_swa();
-            model.set_drop(0, 0); // Turn off Drop-Clause during pure Joint Margin Refinement!
+            model.set_drop(0, 0); // Turn off Drop-Clause during pure Joint Margin Refinement (keep warm EMA!)
         }
 
         for (int i = n_train - 1; i > 0; --i) {
@@ -446,7 +445,7 @@ int main(int argc, char** argv) {
                 model.backward_batch_joint_refine(batch_imgs.data(), tr_ws.data(), bN, master_rng,
                                                   jt_margin, 1U, static_cast<uint32_t>(p_den_jr), w_max_jr);
             }
-            if ((b0 + bN) % 10000 < batch_sz && (ep >= std::max(2, epochs - 3) || is_jr)) {
+            if ((b0 + bN) % 10000 < batch_sz && ep >= 2) {
                 model.accumulate_swa();
             }
         }
@@ -456,7 +455,7 @@ int main(int argc, char** argv) {
             std::cout << "  [Recycled " << rcnt << " dead clauses at ep " << ep << "]\n";
         }
         if (is_jr) model.decay_weights(64);
-        if (ep >= std::max(2, epochs - 3) || is_jr) model.accumulate_swa();
+        if (ep >= 2) model.accumulate_swa();
 
         // Always report 1x (no-TTA) Top-1 (and Top-5 for >=20 classes); evaluate TTA at final epoch
         double ep_top5 = 0.0;
