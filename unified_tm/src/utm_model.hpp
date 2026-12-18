@@ -173,13 +173,14 @@ struct ViewBranch {
         return s;
     }
 
-    void backward_head(int h, int tl, const Workspace& bws, FastRNG& hrng) {
-        if (h == 0 && has_hires)       hires_head.backward_and_update(tl, bws.hires_c, hrng);
-        else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, bws.hires2_c, hrng);
-        else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, bws.mid_c, hrng);
-        else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, bws.coarse_c, hrng);
-        else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, bws.wide_c, hrng);
-        else if (h == 5 && has_pyr)    pyr_head.backward_and_update(tl, bws.pyr_c, hrng);
+    void backward_head(int h, int tl, const Workspace& bws, FastRNG& hrng,
+                       const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0) {
+        if (h == 0 && has_hires)       hires_head.backward_and_update(tl, bws.hires_c, hrng, comb_scores, T_comb, comb_pct);
+        else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, bws.hires2_c, hrng, comb_scores, T_comb, comb_pct);
+        else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, bws.mid_c, hrng, comb_scores, T_comb, comb_pct);
+        else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, bws.coarse_c, hrng, comb_scores, T_comb, comb_pct);
+        else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, bws.wide_c, hrng, comb_scores, T_comb, comb_pct);
+        else if (h == 5 && has_pyr)    pyr_head.backward_and_update(tl, bws.pyr_c, hrng, comb_scores, T_comb, comb_pct);
     }
 
     void joint_refine_head(int h, int tl, int hw, const Workspace& bws,
@@ -472,7 +473,8 @@ struct UnifiedVisionTM {
     }
 
     // Batch-level parallel backward across all branches x 6 heads (12 heads on dual-view!)
-    void backward_batch_and_update(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng) {
+    void backward_batch_and_update(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng,
+                                   int T_comb = 0, int comb_pct = 0) {
         const int jm = std::max(256, cfg.T_margin * 4);
         const int b_lim = cfg.T_margin * 32;
         for (int b = 0; b < bN; ++b) {
@@ -502,7 +504,8 @@ struct UnifiedVisionTM {
             int h = hi % 6;
             FastRNG hrng(h_seeds[hi]);
             for (int b = 0; b < bN; ++b) {
-                branches[br_i].backward_head(h, imgs[b].label, ws_arr[b].br[br_i], hrng);
+                const int* cs = (comb_pct > 0 && T_comb > 0) ? ws_arr[b].scores.data() : nullptr;
+                branches[br_i].backward_head(h, imgs[b].label, ws_arr[b].br[br_i], hrng, cs, T_comb, comb_pct);
             }
         }
     }

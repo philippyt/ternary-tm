@@ -589,17 +589,30 @@ struct ConvPatchHeadTM {
         }
     }
 
-    void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng) {
+    void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng,
+                             const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0) {
         const int T = T_margin;
         const int denom = 2 * T;
+        const bool use_comb = (comb_scores != nullptr && T_comb > 0 && comb_pct > 0);
         std::vector<int8_t> tmp_p;
 
         auto update_class = [&](int y, bool is_pos) {
-            int s = std::clamp(cache.class_scores[y], -T, T);
-            uint32_t prob_num = static_cast<uint32_t>(is_pos ? (T - s) : (T + s));
+            uint32_t prob_num = 0, prob_den = static_cast<uint32_t>(denom);
+            if (!use_comb) {
+                int s = std::clamp(cache.class_scores[y], -T, T);
+                prob_num = static_cast<uint32_t>(is_pos ? (T - s) : (T + s));
+            } else {
+                int sh = std::clamp(cache.class_scores[y], -T, T);
+                int sc = std::clamp(comb_scores[y], -T_comb, T_comb);
+                int64_t ph = (static_cast<int64_t>(is_pos ? (T - sh) : (T + sh)) * 1024LL) / (2LL * T);
+                int64_t pc = (static_cast<int64_t>(is_pos ? (T_comb - sc) : (T_comb + sc)) * 1024LL) / (2LL * T_comb);
+                int64_t pe = (pc * comb_pct + ph * (100 - comb_pct) + 50) / 100;
+                prob_num = static_cast<uint32_t>(std::clamp<int64_t>(pe, 0, 1024));
+                prob_den = 1024U;
+            }
             if (prob_num == 0) return;
 
-            if (rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) {
+            if (rng.bernoulli(prob_num, prob_den)) {
                 int b_delta = is_pos ? 1 : -1;
                 bias[y] = std::clamp(bias[y] + b_delta, -T * 2, T * 2);
             }
@@ -607,7 +620,7 @@ struct ConvPatchHeadTM {
             for (int k : cache.active_clauses) {
                 const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
                 int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
-                if (rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) {
+                if (rng.bernoulli(prob_num, prob_den)) {
                     for (int q = 0; q < Q_BINS; ++q) {
                         int a = qv[q];
                         if (a == 0) continue;
@@ -620,7 +633,7 @@ struct ConvPatchHeadTM {
 
             for (int k : class_clauses[y]) {
                 if (cache.clause_dropped[k]) continue;
-                if (!rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) continue;
+                if (!rng.bernoulli(prob_num, prob_den)) continue;
                 int8_t pol = owner_pol[k];
                 uint8_t fired = cache.clause_fired[k];
                 bool do_t1 = (is_pos && pol > 0) || (!is_pos && pol < 0);
@@ -641,12 +654,13 @@ struct ConvPatchHeadTM {
 
         update_class(true_label, true);
 
+        const int* rank_scores = use_comb ? comb_scores : cache.class_scores.data();
         int hardest_wrong = (true_label + 1) % num_classes;
         int second_wrong  = (true_label + 2) % num_classes;
         int hardest_s = -2000000000, second_s = -2000000000;
         for (int y = 0; y < num_classes; ++y) {
             if (y == true_label) continue;
-            int sc = cache.class_scores[y];
+            int sc = rank_scores[y];
             if (sc > hardest_s) {
                 second_s = hardest_s; second_wrong = hardest_wrong;
                 hardest_s = sc; hardest_wrong = y;
@@ -952,17 +966,30 @@ struct FlatPyrHeadTM {
         }
     }
 
-    void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng) {
+    void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng,
+                             const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0) {
         const int T = T_margin, denom = 2 * T;
+        const bool use_comb = (comb_scores != nullptr && T_comb > 0 && comb_pct > 0);
         auto update_class = [&](int y, bool is_pos) {
-            int s = std::clamp(cache.class_scores[y], -T, T);
-            uint32_t prob_num = static_cast<uint32_t>(is_pos ? (T - s) : (T + s));
+            uint32_t prob_num = 0, prob_den = static_cast<uint32_t>(denom);
+            if (!use_comb) {
+                int s = std::clamp(cache.class_scores[y], -T, T);
+                prob_num = static_cast<uint32_t>(is_pos ? (T - s) : (T + s));
+            } else {
+                int sh = std::clamp(cache.class_scores[y], -T, T);
+                int sc = std::clamp(comb_scores[y], -T_comb, T_comb);
+                int64_t ph = (static_cast<int64_t>(is_pos ? (T - sh) : (T + sh)) * 1024LL) / (2LL * T);
+                int64_t pc = (static_cast<int64_t>(is_pos ? (T_comb - sc) : (T_comb + sc)) * 1024LL) / (2LL * T_comb);
+                int64_t pe = (pc * comb_pct + ph * (100 - comb_pct) + 50) / 100;
+                prob_num = static_cast<uint32_t>(std::clamp<int64_t>(pe, 0, 1024));
+                prob_den = 1024U;
+            }
             if (prob_num == 0) return;
-            if (rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) {
+            if (rng.bernoulli(prob_num, prob_den)) {
                 bias[y] = std::clamp(bias[y] + (is_pos ? 1 : -1), -T * 2, T * 2);
             }
             for (int k : cache.active_clauses) {
-                if (rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) {
+                if (rng.bernoulli(prob_num, prob_den)) {
                     int step = (cache.act[k] >= 3) ? 2 : 1;
                     int16_t& w = W[static_cast<size_t>(k) * C_PAD + y];
                     w = static_cast<int16_t>(std::clamp(static_cast<int>(w) + (is_pos ? step : -step), -W_max, W_max));
@@ -970,7 +997,7 @@ struct FlatPyrHeadTM {
             }
             for (int k : class_clauses[y]) {
                 if (cache.dropped[k]) continue;
-                if (!rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) continue;
+                if (!rng.bernoulli(prob_num, prob_den)) continue;
                 int8_t pol = owner_pol[k];
                 uint8_t fired = cache.act[k] > 0 ? 1 : 0;
                 bool do_t1 = (is_pos && pol > 0) || (!is_pos && pol < 0);
@@ -979,12 +1006,13 @@ struct FlatPyrHeadTM {
             }
         };
         update_class(true_label, true);
+        const int* rank_scores = use_comb ? comb_scores : cache.class_scores.data();
         int hardest_wrong = (true_label + 1) % num_classes;
         int second_wrong  = (true_label + 2) % num_classes;
         int hardest_s = -2000000000, second_s = -2000000000;
         for (int y = 0; y < num_classes; ++y) {
             if (y == true_label) continue;
-            int sc = cache.class_scores[y];
+            int sc = rank_scores[y];
             if (sc > hardest_s) {
                 second_s = hardest_s; second_wrong = hardest_wrong;
                 hardest_s = sc; hardest_wrong = y;

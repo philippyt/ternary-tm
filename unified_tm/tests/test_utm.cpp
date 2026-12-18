@@ -117,6 +117,9 @@ static void test_vision_gray_and_rgb_and_affine() {
     int pd = vmd.forward(rgb, wsd, 321ULL, false, 4, 654ULL);
     assert(pd >= 0 && pd < 10);
     vmd.backward_batch_and_update(&rgb, &wsd, 1, rng);
+    // Also exercise combined-vote TR (both blended 75% and pure 100%)
+    vmd.backward_batch_and_update(&rgb, &wsd, 1, rng, 5000, 75);
+    vmd.backward_batch_and_update(&rgb, &wsd, 1, rng, 5000, 100);
     vmd.backward_batch_joint_refine(&rgb, &wsd, 1, rng, 4000, 1U, 3U, 512);
     vmd.accumulate_swa();
     vmd.prepare_swa_weights();

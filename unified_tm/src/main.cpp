@@ -141,6 +141,9 @@ int main(int argc, char** argv) {
     int jt_margin_ov = -1;
     int w_max_jr = 1024;
     int p_den_jr = 3;
+    int comb_tr_ep = 0;   // Epoch to enable combined-vote TR feedback (0 = off; e.g. 5 = warm up Ep 1..4)
+    int comb_tr_pct = 75; // Combined-vote blend % during combined TR (100 = pure combined, 75 = 75% comb + 25% head)
+    int comb_tr_mult = 5; // T_comb = cfg.T_margin * comb_tr_mult
     int clauses_ov = -1; // For sparse task OR scaling vision heads
 
     // Sparse knobs
@@ -184,6 +187,9 @@ int main(int argc, char** argv) {
         else if (a == "--jt-margin" && i + 1 < argc) jt_margin_ov = std::stoi(argv[++i]);
         else if (a == "--w-max-jr" && i + 1 < argc) w_max_jr = std::stoi(argv[++i]);
         else if (a == "--p-den-jr" && i + 1 < argc) p_den_jr = std::stoi(argv[++i]);
+        else if (a == "--comb-tr-ep" && i + 1 < argc) comb_tr_ep = std::stoi(argv[++i]);
+        else if (a == "--comb-tr-pct" && i + 1 < argc) comb_tr_pct = std::stoi(argv[++i]);
+        else if (a == "--comb-tr-mult" && i + 1 < argc) comb_tr_mult = std::stoi(argv[++i]);
         else if (a == "--clauses" && i + 1 < argc) clauses_ov = std::stoi(argv[++i]);
         else if (a == "--grade-cap" && i + 1 < argc) sp_grade_cap = std::stoi(argv[++i]);
         else if (a == "--min-match" && i + 1 < argc) sp_min_match = std::stoi(argv[++i]);
@@ -376,10 +382,13 @@ int main(int argc, char** argv) {
         std::cout << cfg.view_mode;
     }
     const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 4);
+    const int comb_T = cfg.T_margin * std::max(1, comb_tr_mult);
     std::cout << (cfg.dense_k5 ? "+k5" : "")
               << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()
               << " | TrainTA=" << std::fixed << std::setprecision(2) << (model.train_state_bytes() / 1048576.0) << " MB"
-              << " | T=" << cfg.T_margin << " jm=" << jt_margin << " S=" << cfg.spec_den << " drop=" << cfg.drop_num << "/" << cfg.drop_den
+              << " | T=" << cfg.T_margin << " jm=" << jt_margin;
+    if (comb_tr_ep > 0) std::cout << " combTR(ep>=" << comb_tr_ep << "," << comb_tr_pct << "%,Tc=" << comb_T << ")";
+    std::cout << " S=" << cfg.spec_den << " drop=" << cfg.drop_num << "/" << cfg.drop_den
               << " | aug(flip=" << flip << ",sh=" << max_shift << ",deg=" << max_deg << ",jit=" << jitter << ",cut=" << cutout << ")"
               << " | subspace=" << cfg.use_subspace_routing << " | threads=" << threads << "\n" << std::flush;
 
@@ -454,7 +463,9 @@ int main(int argc, char** argv) {
                 if (pred == batch_imgs[b].label) ++tr_ok;
             }
             if (!is_jr) {
-                model.backward_batch_and_update(batch_imgs.data(), tr_ws.data(), bN, master_rng);
+                int cur_comb_pct = (comb_tr_ep > 0 && ep >= comb_tr_ep) ? comb_tr_pct : 0;
+                model.backward_batch_and_update(batch_imgs.data(), tr_ws.data(), bN, master_rng,
+                                                cur_comb_pct > 0 ? comb_T : 0, cur_comb_pct);
             } else {
                 model.backward_batch_joint_refine(batch_imgs.data(), tr_ws.data(), bN, master_rng,
                                                   jt_margin, 1U, static_cast<uint32_t>(p_den_jr), w_max_jr);
