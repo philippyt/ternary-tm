@@ -1,0 +1,4 @@
+Loaded checkpoint: C:\Users\philip\.t3\scratch\2026-12-17-https-github-com-philippyt-ternary-7290c0ed\unified_tm\build\bench_ckpts\cifar10_s101.ckpt
+[UTM-Vision] 32x32x3 (10 cls) | N_tr=50000 N_ev=50000 [TEST] | view=dual(V0:33600/T=1560+V1:22400/T=1040)+k5 L0=64ch | K=56000 | TrainTA=53.35 MB | T=2600 jm=10400 S=128 drop=1/4 | aug(flip=1,sh=2,deg=8,jit=1,cut=5) | subspace=1 | threads=8
+
+[FINAL] VAL 1x=-1.00% / TTA(1x)=-1.00% | TEST 1x=70.72% / TTA(1x)=70.72% | K=56000 | Stripped=11.16 MB | PeakRSS=566.8 MB

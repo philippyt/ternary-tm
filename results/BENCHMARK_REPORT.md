@@ -74,6 +74,40 @@
 | CIFAR-10 | 101 | `f3f8048` | 80.64 / 82.42 | 79.60 / 81.69 | `f78a1b2c5467b3cd` | `--preset small --clauses 56000 --view 2 --k5 1 --batch 32 --T 10400 --jt-margin 41600 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 1 --cutout 6 --epochs 22 --jr-epochs 12 --tta 14` |
 | CIFAR-10 | 202 | `f3f8048` | 80.72 / 82.36 | 80.42 / 81.94 | `e143bf2799fe45eb` | `--preset small --clauses 56000 --view 2 --k5 1 --batch 32 --T 10400 --jt-margin 41600 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 1 --cutout 6 --epochs 22 --jr-epochs 12 --tta 14` |
 
+## 5. CIFAR-10 Scaling (Clauses & Training Fraction, Seed 42)
+
+| Sweep | Setting | Val 1× / TTA (%) | Test 1× / TTA (%) | Stripped (MB) | Train Time (s) |
+|---|---|---:|---:|---:|---:|
+| Clauses (K) | K = 7,000 | 76.06 / 78.70 | 74.23 / 77.47 | 1.40 | 143.7 |
+| Clauses (K) | K = 14,000 | 77.62 / 80.22 | 77.32 / 79.48 | 2.80 | 381.7 |
+| Clauses (K) | K = 28,000 | 78.72 / 80.84 | 78.62 / 80.33 | 5.59 | 411.7 |
+| Clauses (K) | K = 56,000 | 81.44 / 82.88 | 79.69 / 81.63 | 11.16 | 852.9 |
+| Train Data (K=28k) | 10% (4,500 imgs) | 69.30 / 70.66 | 69.12 / 70.58 | 5.23 | 35.1 |
+| Train Data (K=28k) | 25% (11,250 imgs) | 74.78 / 76.28 | 74.02 / 75.76 | 5.39 | 90.5 |
+| Train Data (K=28k) | 50% (22,500 imgs) | 77.16 / 79.50 | 76.26 / 78.87 | 5.50 | 184.3 |
+| Train Data (K=28k) | 100% (45,000 imgs) | 78.72 / 80.84 | 78.62 / 80.33 | 5.59 | 411.7 |
+
+## 6. Out-of-Distribution Robustness (CIFAR-10.1 & CIFAR-10-C)
+
+- **CIFAR-10.1 (v6, 2,000 images):** `1× = 66.82 ± 0.37%` (drop vs CIFAR-10 test: `13.09 ± 0.18%`), `14× TTA = 68.23 ± 0.30%` (drop: `13.52 ± 0.18%`).
+- **CIFAR-10-C (mean across all 13 corruptions × 5 severities, 3 seeds):** `1× = 67.69%` (drop vs clean `1×`: `-12.21%`).
+
+| Corruption | Sev 1 (%) | Sev 2 (%) | Sev 3 (%) | Sev 4 (%) | Sev 5 (%) | Mean (%) |
+|---|---:|---:|---:|---:|---:|---:|
+| `brightness` | 79.85 | 79.36 | 78.19 | 77.19 | 74.07 | **77.73** |
+| `contrast` | 79.25 | 71.57 | 63.12 | 49.54 | 25.37 | **57.77** |
+| `defocus_blur` | 80.24 | 80.41 | 79.73 | 78.68 | 74.99 | **78.81** |
+| `elastic_transform` | 76.87 | 77.69 | 77.39 | 76.19 | 73.67 | **76.36** |
+| `fog` | 79.46 | 74.71 | 67.92 | 58.33 | 40.50 | **64.18** |
+| `frost` | 76.90 | 72.95 | 68.50 | 68.15 | 64.75 | **70.25** |
+| `gaussian_noise` | 67.26 | 59.30 | 53.02 | 49.96 | 47.52 | **55.41** |
+| `glass_blur` | 69.54 | 70.26 | 72.61 | 61.74 | 64.02 | **67.64** |
+| `impulse_noise` | 71.16 | 58.29 | 46.76 | 34.06 | 28.92 | **47.84** |
+| `motion_blur` | 79.24 | 77.04 | 73.93 | 74.06 | 70.02 | **74.86** |
+| `shot_noise` | 71.85 | 67.23 | 57.78 | 54.65 | 49.01 | **60.10** |
+| `snow` | 77.66 | 72.29 | 71.67 | 68.21 | 66.26 | **71.22** |
+| `zoom_blur` | 79.39 | 79.16 | 78.32 | 77.28 | 75.14 | **77.86** |
+
 ## 7. Per-Class Accuracy Breakdown (Test Set, Mean Over 3 Seeds)
 
 ### MNIST

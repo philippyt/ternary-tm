@@ -579,7 +579,7 @@ def write_markdown_report(summary):
         lines += [
             "## 5. CIFAR-10 Scaling (Clauses & Training Fraction, Seed 42)",
             "",
-            "| Sweep | Setting | Val 1× / 10× (%) | Test 1× / 10× (%) | Stripped (MB) | Train Time (s) |",
+            "| Sweep | Setting | Val 1× / TTA (%) | Test 1× / TTA (%) | Stripped (MB) | Train Time (s) |",
             "|---|---|---:|---:|---:|---:|",
         ]
         for k, v in sc.items():
@@ -598,7 +598,7 @@ def write_markdown_report(summary):
             lines.append(f"- **CIFAR-10.1 (v6, 2,000 images):** `1× = {fmt_ms(c101['acc_1x'])}%` (drop vs CIFAR-10 test: `{fmt_ms(c101['drop_1x'])}%`), `14× TTA = {fmt_ms(c101['acc_tta'])}%` (drop: `{fmt_ms(c101['drop_tta'])}%`).")
         if "cifar10_c" in rob:
             c10c = rob["cifar10_c"]
-            lines.append(f"- **CIFAR-10-C (mean across all corruptions × 5 severities):** `1× = {c10c['mean_all_1x']:.2f}%` (mCE vs clean: `+{c10c['mean_drop_1x']:.2f}%`).")
+            lines.append(f"- **CIFAR-10-C (mean across all {c10c.get('n_corruptions', 15)} corruptions × 5 severities, 3 seeds):** `1× = {c10c['mean_all_1x']:.2f}%` (drop vs clean `1×`: `-{c10c['mean_drop_1x']:.2f}%`).")
             lines += [
                 "",
                 "| Corruption | Sev 1 (%) | Sev 2 (%) | Sev 3 (%) | Sev 4 (%) | Sev 5 (%) | Mean (%) |",
