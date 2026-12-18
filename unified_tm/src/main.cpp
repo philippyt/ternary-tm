@@ -200,6 +200,10 @@ int main(int argc, char** argv) {
     int pl_tau2 = 185;
     int g2_cls_map = 1;
     int g2_l2_solo_jr = 4;
+    int g2_add_zca = 0;
+    int g2_l1_drop_den = 0;
+    int g2_l2_jt_margin = -1;
+    int g2_l2_cutout = 3;
     std::string l1_load_path, l1_save_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -294,6 +298,10 @@ int main(int argc, char** argv) {
         else if (a == "--tau2" && i + 1 < argc) pl_tau2 = std::stoi(argv[++i]);
         else if (a == "--g2-cls-map" && i + 1 < argc) g2_cls_map = std::stoi(argv[++i]);
         else if (a == "--l2-solo-jr" && i + 1 < argc) g2_l2_solo_jr = std::stoi(argv[++i]);
+        else if (a == "--g2-add-zca" && i + 1 < argc) g2_add_zca = std::stoi(argv[++i]);
+        else if (a == "--g2-l1-drop-den" && i + 1 < argc) g2_l1_drop_den = std::stoi(argv[++i]);
+        else if (a == "--l2-jt-margin" && i + 1 < argc) g2_l2_jt_margin = std::stoi(argv[++i]);
+        else if (a == "--l2-cutout" && i + 1 < argc) g2_l2_cutout = std::stoi(argv[++i]);
         else if (a == "--l1-load" && i + 1 < argc) l1_load_path = argv[++i];
         else if (a == "--l1-save" && i + 1 < argc) l1_save_path = argv[++i];
     }
@@ -727,13 +735,15 @@ int main(int argc, char** argv) {
         g2c.pos_pct = l1_pos_pct;
         g2c.neg_pct = l1_neg_pct;
         g2c.use_cls_map = (g2_cls_map != 0);
+        g2c.zca_l1_m = g2_add_zca;
+        g2c.l1_tr_drop_den = g2_l1_drop_den;
         g2c.use_l1_skip = true;
         g2c.l1_skip_num = g2_skip_num;
         g2c.l1_skip_den = g2_skip_den;
         g2c.T_margin = g2_l2_T;
         g2c.spec_den = (s_den_ov > 1) ? static_cast<uint32_t>(s_den_ov) : 128U;
         g2c.max_inc = (max_inc_ov > 0) ? max_inc_ov : 40;
-        g2c.cutout_size = 3;
+        g2c.cutout_size = g2_l2_cutout;
         g2c.seed = seed;
         if (g2_l2_clauses > 0) {
             double r = static_cast<double>(g2_l2_clauses) / 14000.0;
@@ -748,7 +758,8 @@ int main(int argc, char** argv) {
         model.freeze_l1_and_init_l2(g2c, tr_ds.items, train_indices, eval_pool);
 
         const int T_jr2_solo  = g2c.T_margin * 5;
-        const int T_jr2_joint = (jt_margin_ov > 0) ? jt_margin_ov : (g2c.T_margin * 8);
+        const int T_jr2_joint = (g2_l2_jt_margin > 0) ? g2_l2_jt_margin
+                              : ((jt_margin_ov > 0) ? jt_margin_ov : (g2c.T_margin * 8));
         const int comb_T2     = g2c.T_margin * std::max(1, comb_tr_mult);
         std::cout << "[UTM-PureG2 Stage 2: Train L2 on Frozen L1] C_l2=" << model.C_l2
                   << " | K_L1=" << model.l1.total_clauses() << " + K_L2=" << model.total_l2_clauses()
@@ -853,18 +864,18 @@ int main(int argc, char** argv) {
         std::vector<int32_t> sc_ev, sc_te;
         double ev_1x_raw = eval_g2(eval_pool, model.joint_swa_count > 0, true, 1, false, &l2s_1x);
         double ev_1x_cen = eval_g2(eval_pool, model.joint_swa_count > 0, true, 1, true);
-        double ev_tta_raw = (tta_views > 1) ? eval_g2(eval_pool, model.joint_swa_count > 0, true, tta_views, false, &l2s_tta) : ev_1x_raw;
+        double ev_tta_raw = (tta_views > 1) ? eval_g2(eval_pool, model.joint_swa_count > 0, true, tta_views, false, &l2s_tta, !save_val_scores_path.empty() ? &sc_ev : nullptr) : ev_1x_raw;
         double ev_tta_cen = (tta_views > 1)
-                          ? eval_g2(eval_pool, model.joint_swa_count > 0, true, tta_views, true, nullptr, !save_val_scores_path.empty() ? &sc_ev : nullptr)
+                          ? eval_g2(eval_pool, model.joint_swa_count > 0, true, tta_views, true, nullptr, nullptr)
                           : ev_1x_cen;
         if (!save_val_scores_path.empty() && !sc_ev.empty())
             save_score_table(save_val_scores_path, static_cast<int>(eval_pool.size()), g2c.num_classes, sc_ev);
 
         double te_1x = -1.0, te_tta = -1.0;
         if (final_only || val_pool.empty()) {
-            te_1x = eval_g2(te_ds.items, model.joint_swa_count > 0, true, 1, true);
+            te_1x = eval_g2(te_ds.items, model.joint_swa_count > 0, true, 1, false);
             te_tta = (tta_views > 1)
-                   ? eval_g2(te_ds.items, model.joint_swa_count > 0, true, tta_views, true, nullptr, !save_scores_path.empty() ? &sc_te : nullptr)
+                   ? eval_g2(te_ds.items, model.joint_swa_count > 0, true, tta_views, false, nullptr, !save_scores_path.empty() ? &sc_te : nullptr)
                    : te_1x;
             if (!save_scores_path.empty() && !sc_te.empty())
                 save_score_table(save_scores_path, static_cast<int>(te_ds.items.size()), g2c.num_classes, sc_te);

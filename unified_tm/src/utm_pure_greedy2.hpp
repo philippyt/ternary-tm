@@ -23,6 +23,8 @@ struct PureGreedy2Config {
     int pos_pct = 18;          // Target % of +1 per part channel (train-only quantile calibrated)
     int neg_pct = 45;          // Target % of -1 per part channel (middle ~37% = Kleene unknown 0)
     bool use_cls_map = true;   // Append 2*num_classes calibrated spatial L1 class-evidence channels
+    int zca_l1_m = 0;          // If >0, also fuse PureTMCompetitiveL1(P=4, M=zca_l1_m x 2 + 16 DC) ZCA parts into L2!
+    int l1_tr_drop_den = 0;    // If >1, apply 1/den stochastic clause dropout on frozen L1 during L2 training ONLY
     bool use_l1_skip = true;   // Include frozen L1 vote during Joint L1+L2 JR
     int l1_skip_num = 1;       // Rational scaling for frozen L1 vote in joint score
     int l1_skip_den = 1;
@@ -368,6 +370,8 @@ struct PureGreedy2TM {
     PureGreedy2Config cfg;
     UnifiedVisionTM l1;
     L1PartExtractor extractor;
+    PureTMCompetitiveL1 zca_l1;
+    bool has_zca_l1 = false;
     int C_l2 = 0;
     bool pyr_use_m4 = false;
 
@@ -391,7 +395,8 @@ struct PureGreedy2TM {
     struct Workspace {
         UnifiedVisionTM::Workspace l1_ws;
         std::vector<int32_t> ev_buf;
-        TernaryMap m1, m2, m4;
+        std::vector<TernaryPatch128> zca_pbuf;
+        TernaryMap m1_ext, m1_zca, m1, m2, m4;
         ChannelPlane p1, p2;
         BitChannelPlane bp1;
         ConvPatchHeadTM::ForwardCache mid_c, d2_c, k5_c, wide_c, wide2_c;
@@ -401,24 +406,55 @@ struct PureGreedy2TM {
         std::vector<int> joint_scores;
     };
 
+    void build_l2_input_map(const Image& img, const UnifiedVisionTM::Workspace& l1_ws,
+                            std::vector<int32_t>& ev_buf, std::vector<TernaryPatch128>& zca_pbuf,
+                            TernaryMap& m1_ext, TernaryMap& m1_zca, TernaryMap& out16) const {
+        if (!has_zca_l1) {
+            extractor.eval_parts_and_evidence(l1, l1_ws, out16, ev_buf, true);
+            return;
+        }
+        extractor.eval_parts_and_evidence(l1, l1_ws, m1_ext, ev_buf, true);
+        zca_l1.encode_to_16x16(img, zca_pbuf, m1_zca);
+        out16.resize(16, 16, C_l2);
+        const int c1 = m1_ext.C, c2 = m1_zca.C;
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                int8_t* dst = out16.pixel_ptr(y, x);
+                std::copy_n(m1_ext.pixel_ptr(y, x), c1, dst);
+                std::copy_n(m1_zca.pixel_ptr(y, x), c2, dst + c1);
+            }
+        }
+    }
+
     void freeze_l1_and_init_l2(const PureGreedy2Config& c,
                                const std::vector<Image>& tr_imgs, const std::vector<int>& train_indices,
                                const std::vector<Image>& val_imgs) {
         cfg = c;
         l1.prepare_swa_weights();
+        if (cfg.l1_tr_drop_den > 1) l1.set_drop(1U, static_cast<uint32_t>(cfg.l1_tr_drop_den));
+        else l1.set_drop(0, 0);
         FastRNG rng(cfg.seed + 7777ULL);
 
         extractor.fit(l1, tr_imgs, train_indices, cfg.m_parts, cfg.pos_pct, cfg.neg_pct, cfg.use_cls_map, rng);
         C_l2 = extractor.C_out;
+        has_zca_l1 = (cfg.zca_l1_m > 0);
+        if (has_zca_l1) {
+            zca_l1.fit_unsupervised(tr_imgs, train_indices, cfg.zca_l1_m, 4, true, 45, 0.1,
+                                    1, 72, 400000, 15, 47, true, rng, true, 175, true);
+            C_l2 += zca_l1.C_out;
+        }
 
         // MANDATORY PRE-L2 SANITY GATE: Verify balanced trits (ZERO 98% -1 collapse) + informative linear probe!
-        run_l1_trit_and_linear_probe("Frozen-L1-PartMaps", tr_imgs, train_indices, val_imgs,
+        run_l1_trit_and_linear_probe(has_zca_l1 ? "Frozen-L1+PureTM-ZCA" : "Frozen-L1-PartMaps",
+                                     tr_imgs, train_indices, val_imgs,
                                      cfg.num_classes, C_l2,
                                      [&](const Image& im, TernaryMap& out) {
                                          UnifiedVisionTM::Workspace lws;
                                          std::vector<int32_t> ev;
+                                         std::vector<TernaryPatch128> zp;
+                                         TernaryMap me, mz;
                                          l1.forward(im, lws, 0ULL, true, 0, 0ULL);
-                                         extractor.eval_parts_and_evidence(l1, lws, out, ev, true);
+                                         build_l2_input_map(im, lws, ev, zp, me, mz, out);
                                      }, 12);
 
         const int h1 = 16, w1 = 16, h2 = 8, w2 = 8, h4 = 4, w4 = 4;
@@ -454,7 +490,7 @@ struct PureGreedy2TM {
     }
 
     size_t l2_compact_bytes() const {
-        size_t b = extractor.compact_bytes();
+        size_t b = extractor.compact_bytes() + (has_zca_l1 ? zca_l1.compact_inference_bytes() : 0);
         if (has_mid) b += l2_mid.compact_inference_bytes();
         if (has_d2) b += l2_d2.compact_inference_bytes();
         if (has_k5) b += l2_k5.compact_inference_bytes();
@@ -469,12 +505,13 @@ struct PureGreedy2TM {
     int forward_l2(const Image& img, Workspace& ws, uint64_t l2_drop_seed, bool l2_use_swa,
                    bool include_l1_skip, int cutout_sz = 0, uint64_t cut_seed = 0,
                    bool apply_centring = false) const {
-        // Frozen Layer 1 forward (always uses frozen SWA weights!)
-        l1.forward(img, ws.l1_ws, 0ULL, true, 0, 0ULL);
+        // Frozen Layer 1 forward (uses frozen SWA weights; optional stochastic L1 dropout during L2 training ONLY!)
+        uint64_t l1_dseed = (l2_drop_seed != 0 && cfg.l1_tr_drop_den > 1) ? (l2_drop_seed ^ 0xA5A5A5A5ULL) : 0ULL;
+        l1.forward(img, ws.l1_ws, l1_dseed, true, 0, 0ULL);
         ws.l1_scores = ws.l1_ws.scores;
 
-        // Extract balanced 16x16 Kleene ternary part maps from frozen Layer 1
-        extractor.eval_parts_and_evidence(l1, ws.l1_ws, ws.m1, ws.ev_buf, true);
+        // Extract balanced 16x16 Kleene ternary part maps from frozen Layer 1 (+ optional PureTM-ZCA!)
+        build_l2_input_map(img, ws.l1_ws, ws.ev_buf, ws.zca_pbuf, ws.m1_ext, ws.m1_zca, ws.m1);
         if (cutout_sz > 0 && cut_seed != 0) {
             FastRNG crng(cut_seed);
             if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m1, crng, cutout_sz);

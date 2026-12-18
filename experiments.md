@@ -192,3 +192,22 @@ Major breakthrough for Goal 1: pure Tsetlin competitive Type I automata over ZCA
 
 **notes**
 **GOAL 2 COMPLETE!** At **exact equal total size** (`27,996` vs `28,000` clauses, `5.58 MB` vs `5.59 MB`), frozen pure-TM Layer 1 + pure-TM Layer 2 beat 1-layer `28k` by **`+1.72%` at `1×` and `+2.04%` at `14×` TTA** (`80.68% / 82.94%` vs `78.96% / 80.90%`) — and actually **beat our 2× larger 1-layer `56k` model (`82.88%`) at HALF the size (`5.58 MB` vs `11.16 MB`)!** Next (**Goal 3 → ≥ 85.0% CIFAR-10**): (1) verify `--g2-cls-map 0` (individual L1 clauses only) + test fusing Goal-1 `PureTMCompetitiveL1` ZCA patch parts into L2 + L1 clause dropout during L2 training; (2) scale `PureGreedy2TM` to `L1(42k–56k) + L2(42k–56k)` (+ optional 3-layer stack!) until `val 14× ≥ 85.5%`.
+
+## [2026-12-18 23:31] Goal 3 v1: Fuse Goal-1 PureTM-ZCA (144ch) + Frozen-L1 Dropout (1/6) into L2 (still 28k, 5.58 MB!)
+
+**config**
+- model: `PureGreedy2TM` loaded frozen `L1(14k)` (`l1_dual_14k_s42.ckpt`, `77.62% / 79.96%`), extracted `M=240` diverse L1 clauses + `20` spatial L1 class-evidence channels + **Goal-1 `PureTMCompetitiveL1` (`P=4, M=64×2=128 + 16 DC = 144ch`, `dualTau 45/175`, `L=72`, `mis=1`, ZERO k-means/PCA)** -> `C_l2 = 404`, plus **frozen-L1 stochastic dropout `1/6`** during L2 training only! `L2: K_L2=14,000` (`16 Solo-TR + 4 Solo-JR-TM + 12 Joint-JR-TM`, pure Tsetlin `±1` JR)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- seed: 42
+
+**result**
+- Pre-L2 Trit & Probe Gate (`C=404`): `37.4% (-1) / 47.1% (⊥) / 15.5% (+1)`, `min/max +1 = 4.2% / 80.7%`, 21-bin linear probe = **`60.42%`** (`+10.52%` over L1-parts-only `49.90%`!)
+- `L2_solo(14k)`: `76.28%` `1×` after `Solo-JR` (`72.82%` `1×` / **`78.96%` `14×`** after Joint JR — stayed rock-solid vs `58.86% / 67.34%` without L1 dropout!)
+- **`L1(14k) + L2(14k)` (`28,060` clauses, `5.58 MB`):** **`VAL 1× = 81.28%` / `14× = 83.32%`**!
+  - **`+0.60%` `1×` / `+0.38%` `14×`** over Goal 2 (`80.68% / 82.94%`) at identical `5.58 MB`!
+  - **`+2.32%` `1×` / `+2.42%` `14×`** over equal-size 1-layer `28k` (`78.96% / 80.90%`)!
+  - **`+0.44%` `14×`** above our **2× larger** 1-layer `56k` Dual-View model (`82.88%`, `11.16 MB`) at **HALF THE SIZE**!
+  - Still climbing at Ep 32 (`81.12 -> 81.16 -> 81.24 -> 81.28%`).
+
+**notes**
+Both levers worked cleanly together: Goal-1 pure-TA ZCA patch parts + frozen-L1 dropout (`1/6`) pushed a tiny `28k` (`5.58 MB`) 2-layer pure-TM model to **`83.32%` VAL TTA** (`+3.36%` over frozen `L1 14k`!). Next: scale this proven recipe to **`L1(56k) + L2(42k)`** (`+ PureTM-ZCA M=96×2`, `M=320` L1 parts, `--max-shift 3`, `--cutout 8`, `L1-drop 1/6`, scaled `T_jr_joint=80000`) to target **`VAL 14× ≥ 85.5–86.0%`**!
