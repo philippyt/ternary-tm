@@ -1,0 +1,27 @@
+[UTM-Vision] 28x28x1 (10 cls) | N_tr=55000 N_ev=5000 [VAL] | view=dual(V0:16800/T=3120+V1:11200/T=2080)+k5 L0=48ch | K=28000 | TrainTA=18.49 MB | T=5200 jm=20800 combTR(ep>=5,75%,Tc=26000) jr(w=512,swa=eq,drop=1/8) S=128 drop=1/4 | aug(flip=1,sh=2,deg=6,jit=0,cut=4) | subspace=1 | threads=8
+  Ep  1 [TR] | tr=75.11% | 1x=84.18% | stripped=5.02 MB | 20.1s
+  Ep  2 [TR] | tr=81.19% | 1x=85.56% | stripped=5.12 MB | 43.4s
+  Ep  3 [TR] | tr=82.55% | 1x=87.14% | stripped=5.20 MB | 66.9s
+  Ep  4 [TR] | tr=83.13% | 1x=87.40% | stripped=5.25 MB | 90.6s
+  Ep  5 [TR] | tr=82.71% | 1x=88.02% | stripped=5.28 MB | 114.2s
+  Ep  6 [TR] | tr=82.90% | 1x=88.94% | stripped=5.30 MB | 138.1s
+  Ep  7 [TR] | tr=83.62% | 1x=89.44% | stripped=5.32 MB | 161.9s
+  Ep  8 [TR] | tr=83.96% | 1x=89.72% | stripped=5.34 MB | 185.8s
+  Ep  9 [TR] | tr=84.01% | 1x=90.20% | stripped=5.36 MB | 226.0s
+  Ep 10 [TR] | tr=84.22% | 1x=88.96% | stripped=5.37 MB | 240.8s
+  Ep 11 [TR] | tr=84.31% | 1x=89.44% | stripped=5.38 MB | 255.9s
+  Ep 12 [TR] | tr=84.70% | 1x=90.32% | stripped=5.39 MB | 270.6s
+  Ep 13 [TR] | tr=84.61% | 1x=90.40% | stripped=5.41 MB | 285.7s
+  Ep 14 [TR] | tr=84.73% | 1x=90.20% | stripped=5.41 MB | 302.5s
+  Ep 15 [TR] | tr=84.77% | 1x=89.72% | stripped=5.43 MB | 317.7s
+  Ep 16 [TR] | tr=84.74% | 1x=89.28% | stripped=5.43 MB | 332.6s
+  Ep 17 [JR] | tr=89.43% | 1x=90.70% | stripped=5.43 MB | 348.4s
+  Ep 18 [JR] | tr=89.05% | 1x=91.18% | stripped=5.43 MB | 363.6s
+  Ep 19 [JR] | tr=89.01% | 1x=91.32% | stripped=5.43 MB | 378.8s
+  Ep 20 [JR] | tr=88.57% | 1x=91.34% | stripped=5.43 MB | 394.1s
+  Ep 21 [JR] | tr=88.59% | 1x=91.66% | stripped=5.43 MB | 409.4s
+  Ep 22 [JR] | tr=88.52% | 1x=91.62% | stripped=5.43 MB | 424.9s
+  Ep 23 [JR] | tr=88.60% | 1x=91.86% | stripped=5.43 MB | 440.0s
+  Ep 24 [JR] | tr=88.59% | 1x=91.84% | stripped=5.43 MB | 455.5s
+
+[FINAL] VAL 1x=91.84% / TTA(10x)=91.94% | TEST 1x=91.14% / TTA(10x)=91.11% | K=28000 | Stripped=5.43 MB | PeakRSS=224.3 MB
