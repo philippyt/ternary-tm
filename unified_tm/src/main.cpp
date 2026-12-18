@@ -271,6 +271,8 @@ int main(int argc, char** argv) {
                 model.train_sample(tr_all.indices.data() + p0, static_cast<int>(p1 - p0),
                                    tr_all.labels[idx], ws, rng, s, !is_jr);
             }
+            if (is_jr) model.decay_weights(24);
+            else model.decay_weights(64);
             if (ep >= std::max(1, epochs / 2) || is_jr) model.accumulate_swa();
 
             if (ep == 1 || ep == epochs || ep == epochs + jr_epochs || (ep % 5 == 0)) {

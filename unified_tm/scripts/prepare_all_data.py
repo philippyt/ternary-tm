@@ -157,13 +157,13 @@ def prepare_cifar100():
     write_utm_img_bin(out_te, xte, yte, 100)
 
 
-def prepare_imdb(max_features=40000):
+def prepare_imdb(max_features=65535):
     out_tr = os.path.join(DATA, "imdb", "train.utms")
     out_te = os.path.join(DATA, "imdb", "test.utms")
     if os.path.exists(out_tr) and os.path.exists(out_te):
         print("[OK] imdb already prepared.")
         return
-    print("[PREP] imdb (stanfordnlp/imdb -> 1..4 grams + SelectKBest chi2 fit strictly on train)...")
+    print(f"[PREP] imdb (stanfordnlp/imdb -> 1..4 grams + SelectKBest(chi2, k={max_features}) fit strictly on train)...")
     from datasets import load_dataset
     from sklearn.feature_extraction.text import CountVectorizer
     from sklearn.feature_selection import SelectKBest, chi2
@@ -172,7 +172,12 @@ def prepare_imdb(max_features=40000):
     tr_y = np.array(ds["train"]["label"], dtype=np.int32)
     te_text = list(ds["test"]["text"])
     te_y = np.array(ds["test"]["label"], dtype=np.int32)
-    vec = CountVectorizer(ngram_range=(1, 4), min_df=3, binary=True, lowercase=True, max_features=300000)
+    # Shuffle train deterministically so any tail --val-split is cleanly 50/50 balanced!
+    perm = np.random.RandomState(42).permutation(len(tr_y))
+    tr_text = [tr_text[i] for i in perm]
+    tr_y = tr_y[perm]
+    # Exact tmu / FPTM-style tokenization: keep 1-char tokens ('1'..'9', 'i') and 1..3-grams before SelectKBest(chi2)!
+    vec = CountVectorizer(ngram_range=(1, 3), min_df=2, binary=True, lowercase=True, token_pattern=r"(?u)\b\w+\b")
     X_tr = vec.fit_transform(tr_text)
     X_te = vec.transform(te_text)
     skb = SelectKBest(chi2, k=min(max_features, X_tr.shape[1]))
@@ -272,7 +277,8 @@ def prepare_amazon_sales(noise_ratio=0.20):
         return csr_matrix((np.ones(3 * n, dtype=np.uint8), (rows, cols)), shape=(n, D))
 
     idx_all = np.arange(len(data_a))
-    idx_tr, idx_te = train_test_split(idx_all, test_size=0.25, random_state=42)
+    # Use a distinct split seed (123) from noise seed (42) so noisy_idx distributes evenly 20% in train and 20% in test!
+    idx_tr, idx_te = train_test_split(idx_all, test_size=0.25, random_state=123)
     write_utm_sparse_bin(out_tr_a, to_csr(u_a[idx_tr], p_a[idx_tr], c_a[idx_tr]), y_a[idx_tr], n_cls)
     write_utm_sparse_bin(out_te_a, to_csr(u_a[idx_te], p_a[idx_te], c_a[idx_te]), y_a[idx_te], n_cls)
 
@@ -307,6 +313,6 @@ if __name__ == "__main__":
     prepare_idx_dataset("fmnist", "http://fashion-mnist.s3-website.eu-central-1.amazonaws.com/")
     prepare_cifar10()
     prepare_cifar100()
-    prepare_imdb(max_features=40000)
+    prepare_imdb(max_features=65535)
     prepare_amazon_sales(noise_ratio=0.20)
     print("ALL 7 DATASETS PREPARED SUCCESSFULLY!")
