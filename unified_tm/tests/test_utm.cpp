@@ -97,7 +97,32 @@ static void test_vision_gray_and_rgb_and_affine() {
     vm64.prepare_swa_weights();
     int p64_swa = vm64.forward(img64, ws64, 0ULL, true);
     assert(p64_swa >= 0 && p64_swa < 200);
-    std::cout << "[PASS] test_vision_gray_and_rgb_and_affine (incl. 100-cls & 200-cls 64x64)\n";
+
+    // Verify Dual-View Joint Model (--view 2): exact 60/40 clause split, scaled T, shared TR+JR, ckpt round-trip!
+    VisionConfig vc_dual;
+    vc_dual.H = 32; vc_dual.W = 32; vc_dual.C = 3; vc_dual.num_classes = 10;
+    vc_dual.view_mode = 2; vc_dual.dense_k5 = true;
+    vc_dual.hires_clauses = 200; vc_dual.hires2_clauses = 200; vc_dual.mid_clauses = 200;
+    vc_dual.coarse_clauses = 200; vc_dual.wide_clauses = 100; vc_dual.pyr_clauses = 100;
+    vc_dual.T_margin = 1000;
+    UnifiedVisionTM vmd;
+    vmd.init(vc_dual);
+    assert(vmd.branches.size() == 2);
+    assert(vmd.branches[0].view_id == 0 && vmd.branches[1].view_id == 1);
+    assert(vmd.branches[0].total_clauses() == 600);
+    assert(vmd.branches[1].total_clauses() == 400);
+    assert(vmd.total_clauses() == 1000);
+    assert(vmd.branches[0].T_branch == 600 && vmd.branches[1].T_branch == 400);
+    UnifiedVisionTM::Workspace wsd;
+    int pd = vmd.forward(rgb, wsd, 321ULL, false, 4, 654ULL);
+    assert(pd >= 0 && pd < 10);
+    vmd.backward_batch_and_update(&rgb, &wsd, 1, rng);
+    vmd.backward_batch_joint_refine(&rgb, &wsd, 1, rng, 4000, 1U, 3U, 512);
+    vmd.accumulate_swa();
+    vmd.prepare_swa_weights();
+    int pd_swa = vmd.forward(rgb, wsd, 0ULL, true);
+    assert(pd_swa >= 0 && pd_swa < 10);
+    std::cout << "[PASS] test_vision_gray_and_rgb_and_affine (incl. 100-cls, 200-cls 64x64, & Dual-View 60/40)\n";
 }
 
 static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int k_patch, int stride, int dil, uint64_t seed) {

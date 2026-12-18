@@ -20,8 +20,8 @@ struct VisionConfig {
     int hires_clauses  = 5000; // 3x3 s2 d1 on full HxW (sharp 3x3 micro-parts)
     int hires2_clauses = 5000; // 3x3 s2 d2 on full HxW (sharp 5x5 un-blurred parts, shares p1!)
     int mid_clauses    = 6000; // 3x3 s1 d1 on H/2 x W/2
-    int coarse_clauses = 5000; // 3x3 s1 d2 on H/2 x W/2
-    int wide_clauses   = 3000; // 3x3 s1 d2 on H/4 x W/4
+    int coarse_clauses = 5000; // 3x3 s1 d2 or 5x5 s1 on H/2 x W/2
+    int wide_clauses   = 3000; // 3x3 s1 d2 or 5x5 s1 on H/4 x W/4
     int pyr_clauses    = 3000; // H/4xW/4 + 4x4+2x2+1x1 holistic grid
 
     int T_margin = 3600;
@@ -35,15 +35,15 @@ struct VisionConfig {
     int neg_hard_pct = 75;
     int cutout_size = 6;
     bool use_subspace_routing = true;
-    int view_mode = 0; // 0 = Multi-Scale HOG + Color Opponents; 1 = Steerable Bars + Adaptive Thresh + Hue Wheel
+    int view_mode = 0; // 0 = HOG + Color Opponents; 1 = Steerable/Chroma HOG + Hue Wheel; 2 = Dual-View (60/40 V0+V1)
     bool dense_k5 = false; // If true, coarse & wide use dense 5x5 patches (zero extra stripped bytes!)
     uint64_t seed = 42;
 };
 
-// Unified Multi-Scale Pure-Integer Vision Ternary TM (works identically on 28x28x1, 32x32x3, 64x64x3, 10..200 cls!)
-struct UnifiedVisionTM {
-    VisionConfig cfg;
-    int l0_C = 64;
+// One multi-scale 6-head convolutional branch bound to a specific ternary L0 view (0 or 1).
+struct ViewBranch {
+    int view_id = 0;
+    int T_branch = 3600;
 
     ConvPatchHeadTM hires_head;
     ConvPatchHeadTM hires2_head;
@@ -52,80 +52,144 @@ struct UnifiedVisionTM {
     ConvPatchHeadTM wide_head;
     FlatPyrHeadTM   pyr_head;
 
-    bool has_hires = false, has_hires2 = false, has_mid = false, has_coarse = false, has_wide = false, has_pyr = false;
-    bool extra_down = false; // Automatically pool 64x64 -> 32x32 before multi-scale heads!
+    bool has_hires = false, has_hires2 = false, has_mid = false;
+    bool has_coarse = false, has_wide = false, has_pyr = false;
 
-    std::vector<int32_t> joint_bias;
-    std::vector<int64_t> joint_bias_acc;
-    int joint_swa_count = 0;
+    struct Workspace {
+        TernaryMap m0, m1, m2, m4;
+        ChannelPlane p1, p2, p4;
+        ConvPatchHeadTM::ForwardCache hires_c, hires2_c, mid_c, coarse_c, wide_c;
+        FlatPyrHeadTM::ForwardCache pyr_c;
+    };
 
-    void init(const VisionConfig& c) {
-        cfg = c;
-        l0_C = universal_vision_channels(cfg.C);
-        FastRNG rng(cfg.seed);
+    void init(int vid, const VisionConfig& cfg, int l0_C, bool extra_down,
+              int k_hires, int k_hires2, int k_mid, int k_coarse, int k_wide, int k_pyr,
+              int t_branch, FastRNG& rng) {
+        view_id = vid;
+        T_branch = t_branch;
 
-        extra_down = (cfg.H > 40 || cfg.W > 40);
         const int h1 = extra_down ? std::max(1, cfg.H / 2) : cfg.H;
         const int w1 = extra_down ? std::max(1, cfg.W / 2) : cfg.W;
         const int h2 = std::max(1, h1 / 2), w2 = std::max(1, w1 / 2);
         const int h4 = std::max(1, h2 / 2), w4 = std::max(1, w2 / 2);
 
-        has_hires  = (cfg.hires_clauses > 0);
-        has_hires2 = (cfg.hires2_clauses > 0 && h1 >= 5 && w1 >= 5);
-        has_mid    = (cfg.mid_clauses > 0);
-        has_coarse = (cfg.coarse_clauses > 0);
-        has_wide   = (cfg.wide_clauses > 0 && h4 >= 5 && w4 >= 5);
-        has_pyr    = (cfg.pyr_clauses > 0);
+        has_hires  = (k_hires > 0);
+        has_hires2 = (k_hires2 > 0 && h1 >= 5 && w1 >= 5);
+        has_mid    = (k_mid > 0);
+        has_coarse = (k_coarse > 0);
+        has_wide   = (k_wide > 0 && h4 >= 5 && w4 >= 5);
+        has_pyr    = (k_pyr > 0);
 
         if (has_hires) {
-            // 3x3 dense stride-2 on full HxW (sharp 3x3 un-aliased micro-parts)
-            hires_head.init(cfg.num_classes, cfg.hires_clauses, h1, w1, l0_C, 3, 2, rng,
-                            cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
+            hires_head.init(cfg.num_classes, k_hires, h1, w1, l0_C, 3, 2, rng,
+                            T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                             cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
         }
         if (has_hires2) {
-            // 3x3 dilated-2 stride-2 on full HxW (sharp 5x5 parts WITHOUT 2x2 pooling blur, shares p1!)
-            hires2_head.init(cfg.num_classes, cfg.hires2_clauses, h1, w1, l0_C, 3, 2, rng,
-                             cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
+            hires2_head.init(cfg.num_classes, k_hires2, h1, w1, l0_C, 3, 2, rng,
+                             T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
                              cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
         }
         if (has_mid) {
-            // 3x3 stride 1 on H/2 x W/2 (fine-to-mid parts)
-            mid_head.init(cfg.num_classes, cfg.mid_clauses, h2, w2, l0_C, 3, 1, rng,
-                          cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
+            mid_head.init(cfg.num_classes, k_mid, h2, w2, l0_C, 3, 1, rng,
+                          T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                           cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
         }
         if (has_coarse) {
-            // 5x5 dense (when dense_k5=true) or 3x3 dilated-2 on H/2 x W/2 (= 10x10 full-image field)
             int ck = cfg.dense_k5 ? 5 : 3;
             int cd = cfg.dense_k5 ? 1 : 2;
-            coarse_head.init(cfg.num_classes, cfg.coarse_clauses, h2, w2, l0_C, ck, 1, rng,
-                             cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
+            coarse_head.init(cfg.num_classes, k_coarse, h2, w2, l0_C, ck, 1, rng,
+                             T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
                              cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, cd);
         }
         if (has_wide) {
-            // 5x5 dense (when dense_k5=true) or 3x3 dilated-2 on H/4 x W/4 (= 20x20 whole-object geometry)
             int wk = cfg.dense_k5 ? 5 : 3;
             int wd = cfg.dense_k5 ? 1 : 2;
-            wide_head.init(cfg.num_classes, cfg.wide_clauses, h4, w4, l0_C, wk, 1, rng,
-                           cfg.T_margin, 128, cfg.spec_den, std::min(48, cfg.max_inc + 4), 2, 5,
+            wide_head.init(cfg.num_classes, k_wide, h4, w4, l0_C, wk, 1, rng,
+                           T_branch, 128, cfg.spec_den, std::min(48, cfg.max_inc + 4), 2, 5,
                            cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, wd);
         }
         if (has_pyr) {
-            // Whole-Image Holistic Grid Head (1-bin T scaled to T_margin/3 so it trains with full signal!)
-            pyr_head.init(cfg.num_classes, cfg.pyr_clauses, h4, w4, l0_C, rng,
-                          std::max(400, cfg.T_margin / 3), 128, cfg.spec_den, 128, 1, 4, 16,
+            pyr_head.init(cfg.num_classes, k_pyr, h4, w4, l0_C, rng,
+                          std::max(300, T_branch / 3), 128, cfg.spec_den, 128, 1, 4, 16,
                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
         }
+    }
 
-        joint_bias.assign(cfg.num_classes, 0);
-        joint_bias_acc.assign(cfg.num_classes, 0);
-        joint_swa_count = 0;
+    void forward(const Image& img, VisionScratch& vsc, Workspace& bws, bool extra_down,
+                 uint64_t sample_seed, bool use_swa, int cutout_box, uint64_t cutout_seed) const {
+        if (extra_down) {
+            encode_vision_dispatch(img, bws.m0, vsc, view_id);
+            if (cutout_box > 0 && cutout_seed != 0) {
+                FastRNG crng(cutout_seed);
+                if (crng.next_u32() & 1U) apply_kleene_cutout(bws.m0, crng, cutout_box);
+            }
+            ternary_pool_2x2(bws.m0, bws.m1, 1);
+        } else {
+            encode_vision_dispatch(img, bws.m1, vsc, view_id);
+            if (cutout_box > 0 && cutout_seed != 0) {
+                FastRNG crng(cutout_seed);
+                if (crng.next_u32() & 1U) apply_kleene_cutout(bws.m1, crng, cutout_box);
+            }
+        }
+        const bool is_tr = (sample_seed != 0);
+        const uint64_t vmix = (view_id == 0) ? 0ULL : 0x9E3779B97F4A7C15ULL;
+        if (has_hires || has_hires2) {
+            bws.p1.build_stride2(bws.m1);
+            if (has_hires)  hires_head.forward(bws.m1, bws.p1, bws.hires_c,  is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+            if (has_hires2) hires2_head.forward(bws.m1, bws.p1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+        }
+        if (has_mid || has_coarse || has_wide || has_pyr) {
+            ternary_pool_2x2(bws.m1, bws.m2, 1);
+            if (has_mid || has_coarse) {
+                bws.p2.build_stride1(bws.m2);
+                if (has_mid)    mid_head.forward(bws.m2, bws.p2, bws.mid_c,    is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                if (has_coarse) coarse_head.forward(bws.m2, bws.p2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+            }
+        }
+        if (has_wide || has_pyr) {
+            ternary_pool_2x2(bws.m2, bws.m4, 1);
+            if (has_wide) {
+                bws.p4.build_stride1(bws.m4);
+                wide_head.forward(bws.m4, bws.p4, bws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
+            }
+            if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa);
+        }
+    }
+
+    inline int branch_score(const Workspace& bws, int y) const {
+        int s = 0;
+        if (has_hires)  s += bws.hires_c.class_scores[y];
+        if (has_hires2) s += bws.hires2_c.class_scores[y];
+        if (has_mid)    s += bws.mid_c.class_scores[y];
+        if (has_coarse) s += bws.coarse_c.class_scores[y];
+        if (has_wide)   s += bws.wide_c.class_scores[y];
+        if (has_pyr)    s += bws.pyr_c.class_scores[y] * 3;
+        return s;
+    }
+
+    void backward_head(int h, int tl, const Workspace& bws, FastRNG& hrng) {
+        if (h == 0 && has_hires)       hires_head.backward_and_update(tl, bws.hires_c, hrng);
+        else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, bws.hires2_c, hrng);
+        else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, bws.mid_c, hrng);
+        else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, bws.coarse_c, hrng);
+        else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, bws.wide_c, hrng);
+        else if (h == 5 && has_pyr)    pyr_head.backward_and_update(tl, bws.pyr_c, hrng);
+    }
+
+    void joint_refine_head(int h, int tl, int hw, const Workspace& bws,
+                           uint32_t p_num, uint32_t p_den, int w_max_lim, FastRNG& hrng) {
+        if (h == 0 && has_hires)       hires_head.update_joint_weights(tl, hw, bws.hires_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 1 && has_hires2) hires2_head.update_joint_weights(tl, hw, bws.hires2_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 2 && has_mid)    mid_head.update_joint_weights(tl, hw, bws.mid_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 3 && has_coarse) coarse_head.update_joint_weights(tl, hw, bws.coarse_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 4 && has_wide)   wide_head.update_joint_weights(tl, hw, bws.wide_c, p_num, p_den, w_max_lim, hrng);
+        else if (h == 5 && has_pyr)    pyr_head.update_joint_weights(tl, hw, bws.pyr_c, p_num, p_den, w_max_lim, hrng);
     }
 
     void accumulate_swa() {
@@ -135,14 +199,6 @@ struct UnifiedVisionTM {
         if (has_coarse) coarse_head.accumulate_swa();
         if (has_wide)   wide_head.accumulate_swa();
         if (has_pyr)    pyr_head.accumulate_swa();
-        if (joint_swa_count == 0) {
-            for (int y = 0; y < cfg.num_classes; ++y) joint_bias_acc[y] = static_cast<int64_t>(joint_bias[y]) << 4;
-        } else {
-            for (int y = 0; y < cfg.num_classes; ++y) {
-                joint_bias_acc[y] += (((static_cast<int64_t>(joint_bias[y]) << 4) - joint_bias_acc[y]) >> 3);
-            }
-        }
-        ++joint_swa_count;
     }
 
     void prepare_swa_weights() {
@@ -161,8 +217,6 @@ struct UnifiedVisionTM {
         if (has_coarse) coarse_head.reset_swa();
         if (has_wide)   wide_head.reset_swa();
         if (has_pyr)    pyr_head.reset_swa();
-        std::fill(joint_bias_acc.begin(), joint_bias_acc.end(), 0);
-        joint_swa_count = 0;
     }
 
     void decay_weights(int div) {
@@ -175,7 +229,6 @@ struct UnifiedVisionTM {
     }
 
     void set_drop(uint32_t d_num, uint32_t d_den) {
-        cfg.drop_num = d_num; cfg.drop_den = d_den;
         if (has_hires)  { hires_head.drop_num = d_num;  hires_head.drop_den = d_den; }
         if (has_hires2) { hires2_head.drop_num = d_num; hires2_head.drop_den = d_den; }
         if (has_mid)    { mid_head.drop_num = d_num;    mid_head.drop_den = d_den; }
@@ -184,7 +237,7 @@ struct UnifiedVisionTM {
         if (has_pyr)    { pyr_head.drop_num = d_num;    pyr_head.drop_den = d_den; }
     }
 
-    int recycle_dead_clauses(FastRNG& rng, int min_l1 = 4) {
+    int recycle_dead_clauses(FastRNG& rng, int min_l1) {
         int tot = 0;
         if (has_hires)  tot += hires_head.recycle_dead_clauses(rng, min_l1);
         if (has_hires2) tot += hires2_head.recycle_dead_clauses(rng, min_l1);
@@ -194,12 +247,145 @@ struct UnifiedVisionTM {
         return tot;
     }
 
+    int total_clauses() const {
+        return (has_hires ? hires_head.K : 0) + (has_hires2 ? hires2_head.K : 0)
+             + (has_mid ? mid_head.K : 0) + (has_coarse ? coarse_head.K : 0)
+             + (has_wide ? wide_head.K : 0) + (has_pyr ? pyr_head.K : 0);
+    }
+
+    size_t train_state_bytes() const {
+        return (has_hires ? hires_head.bank.train_state_bytes() : 0)
+             + (has_hires2 ? hires2_head.bank.train_state_bytes() : 0)
+             + (has_mid ? mid_head.bank.train_state_bytes() : 0)
+             + (has_coarse ? coarse_head.bank.train_state_bytes() : 0)
+             + (has_wide ? wide_head.bank.train_state_bytes() : 0)
+             + (has_pyr ? pyr_head.bank.train_state_bytes() : 0);
+    }
+
+    size_t compact_inference_bytes() const {
+        return (has_hires ? hires_head.compact_inference_bytes() : 0)
+             + (has_hires2 ? hires2_head.compact_inference_bytes() : 0)
+             + (has_mid ? mid_head.compact_inference_bytes() : 0)
+             + (has_coarse ? coarse_head.compact_inference_bytes() : 0)
+             + (has_wide ? wide_head.compact_inference_bytes() : 0)
+             + (has_pyr ? pyr_head.compact_inference_bytes() : 0);
+    }
+
+    void save_bin(std::ostream& os) const {
+        if (has_hires)  hires_head.save_bin(os);
+        if (has_hires2) hires2_head.save_bin(os);
+        if (has_mid)    mid_head.save_bin(os);
+        if (has_coarse) coarse_head.save_bin(os);
+        if (has_wide)   wide_head.save_bin(os);
+        if (has_pyr)    pyr_head.save_bin(os);
+    }
+
+    void load_bin(std::istream& is) {
+        if (has_hires)  hires_head.load_bin(is);
+        if (has_hires2) hires2_head.load_bin(is);
+        if (has_mid)    mid_head.load_bin(is);
+        if (has_coarse) coarse_head.load_bin(is);
+        if (has_wide)   wide_head.load_bin(is);
+        if (has_pyr)    pyr_head.load_bin(is);
+    }
+};
+
+// Unified Multi-Scale Pure-Integer Vision Ternary TM (supports single-view 0/1 and joint dual-view 2).
+struct UnifiedVisionTM {
+    VisionConfig cfg;
+    int l0_C = 64;
+    bool extra_down = false; // Automatically pool 64x64 -> 32x32 before multi-scale heads!
+    std::vector<ViewBranch> branches;
+
+    std::vector<int32_t> joint_bias;
+    std::vector<int64_t> joint_bias_acc;
+    int joint_swa_count = 0;
+
+    static int split_clauses_60(int k_tot, int num_classes) {
+        if (k_tot <= 0) return 0;
+        const int unit = std::max(2, num_classes * 2);
+        int k0 = ((k_tot * 60 / 100 + unit / 2) / unit) * unit;
+        k0 = std::clamp(k0, unit, std::max(unit, k_tot - unit));
+        return k0;
+    }
+
+    void init(const VisionConfig& c) {
+        cfg = c;
+        l0_C = universal_vision_channels(cfg.C);
+        FastRNG rng(cfg.seed);
+        extra_down = (cfg.H > 40 || cfg.W > 40);
+
+        branches.clear();
+        if (cfg.view_mode == 2) {
+            // Single unified dual-view model: 60% clauses + T on View 0, 40% clauses + T on View 1
+            branches.resize(2);
+            const int kh0  = split_clauses_60(cfg.hires_clauses,  cfg.num_classes);
+            const int kh20 = split_clauses_60(cfg.hires2_clauses, cfg.num_classes);
+            const int km0  = split_clauses_60(cfg.mid_clauses,    cfg.num_classes);
+            const int kc0  = split_clauses_60(cfg.coarse_clauses, cfg.num_classes);
+            const int kw0  = split_clauses_60(cfg.wide_clauses,   cfg.num_classes);
+            const int kp0  = split_clauses_60(cfg.pyr_clauses,    cfg.num_classes);
+            const int t0   = std::max(200, (cfg.T_margin * 60 + 50) / 100);
+            const int t1   = std::max(200, cfg.T_margin - t0);
+
+            branches[0].init(0, cfg, l0_C, extra_down, kh0, kh20, km0, kc0, kw0, kp0, t0, rng);
+            branches[1].init(1, cfg, l0_C, extra_down,
+                             cfg.hires_clauses - kh0, cfg.hires2_clauses - kh20,
+                             cfg.mid_clauses - km0,   cfg.coarse_clauses - kc0,
+                             cfg.wide_clauses - kw0,  cfg.pyr_clauses - kp0, t1, rng);
+        } else {
+            branches.resize(1);
+            branches[0].init(cfg.view_mode, cfg, l0_C, extra_down,
+                             cfg.hires_clauses, cfg.hires2_clauses, cfg.mid_clauses,
+                             cfg.coarse_clauses, cfg.wide_clauses, cfg.pyr_clauses,
+                             cfg.T_margin, rng);
+        }
+
+        joint_bias.assign(cfg.num_classes, 0);
+        joint_bias_acc.assign(cfg.num_classes, 0);
+        joint_swa_count = 0;
+    }
+
+    void accumulate_swa() {
+        for (auto& br : branches) br.accumulate_swa();
+        if (joint_swa_count == 0) {
+            for (int y = 0; y < cfg.num_classes; ++y) joint_bias_acc[y] = static_cast<int64_t>(joint_bias[y]) << 4;
+        } else {
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                joint_bias_acc[y] += (((static_cast<int64_t>(joint_bias[y]) << 4) - joint_bias_acc[y]) >> 3);
+            }
+        }
+        ++joint_swa_count;
+    }
+
+    void prepare_swa_weights() {
+        for (auto& br : branches) br.prepare_swa_weights();
+    }
+
+    void reset_swa() {
+        for (auto& br : branches) br.reset_swa();
+        std::fill(joint_bias_acc.begin(), joint_bias_acc.end(), 0);
+        joint_swa_count = 0;
+    }
+
+    void decay_weights(int div) {
+        for (auto& br : branches) br.decay_weights(div);
+    }
+
+    void set_drop(uint32_t d_num, uint32_t d_den) {
+        cfg.drop_num = d_num; cfg.drop_den = d_den;
+        for (auto& br : branches) br.set_drop(d_num, d_den);
+    }
+
+    int recycle_dead_clauses(FastRNG& rng, int min_l1 = 4) {
+        int tot = 0;
+        for (auto& br : branches) tot += br.recycle_dead_clauses(rng, min_l1);
+        return tot;
+    }
+
     struct Workspace {
         VisionScratch vsc;
-        TernaryMap m0, m1, m2, m4;
-        ChannelPlane p1, p2, p4;
-        ConvPatchHeadTM::ForwardCache hires_c, hires2_c, mid_c, coarse_c, wide_c;
-        FlatPyrHeadTM::ForwardCache pyr_c;
+        std::vector<ViewBranch::Workspace> br;
         std::vector<int> scores;
     };
 
@@ -207,55 +393,18 @@ struct UnifiedVisionTM {
         int s = (use_swa && joint_swa_count > 0)
               ? static_cast<int>((joint_bias_acc[y] + 8) >> 4)
               : joint_bias[y];
-        if (has_hires)  s += ws.hires_c.class_scores[y];
-        if (has_hires2) s += ws.hires2_c.class_scores[y];
-        if (has_mid)    s += ws.mid_c.class_scores[y];
-        if (has_coarse) s += ws.coarse_c.class_scores[y];
-        if (has_wide)   s += ws.wide_c.class_scores[y];
-        if (has_pyr)    s += ws.pyr_c.class_scores[y] * 3; // Balance 1-bin holistic head against 12-bin conv heads!
+        for (size_t b = 0; b < branches.size(); ++b) {
+            s += branches[b].branch_score(ws.br[b], y);
+        }
         return s;
     }
 
     int forward(const Image& img, Workspace& ws, uint64_t sample_seed = 0,
                 bool use_swa = false, int cutout_box = 0, uint64_t cutout_seed = 0) const {
-        if (extra_down) {
-            encode_vision_dispatch(img, ws.m0, ws.vsc, cfg.view_mode);
-            if (cutout_box > 0 && cutout_seed != 0) {
-                FastRNG crng(cutout_seed);
-                if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m0, crng, cutout_box);
-            }
-            ternary_pool_2x2(ws.m0, ws.m1, 1);
-        } else {
-            encode_vision_dispatch(img, ws.m1, ws.vsc, cfg.view_mode);
-            if (cutout_box > 0 && cutout_seed != 0) {
-                FastRNG crng(cutout_seed);
-                if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m1, crng, cutout_box);
-            }
+        if (ws.br.size() != branches.size()) ws.br.resize(branches.size());
+        for (size_t b = 0; b < branches.size(); ++b) {
+            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed);
         }
-        const bool is_tr = (sample_seed != 0);
-        if (has_hires || has_hires2) {
-            ws.p1.build_stride2(ws.m1);
-            if (has_hires)  hires_head.forward(ws.m1, ws.p1, ws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL) : 0ULL, use_swa);
-            if (has_hires2) hires2_head.forward(ws.m1, ws.p1, ws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL) : 0ULL, use_swa);
-        }
-
-        if (has_mid || has_coarse || has_wide || has_pyr) {
-            ternary_pool_2x2(ws.m1, ws.m2, 1);
-            if (has_mid || has_coarse) {
-                ws.p2.build_stride1(ws.m2);
-                if (has_mid)    mid_head.forward(ws.m2, ws.p2, ws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL) : 0ULL, use_swa);
-                if (has_coarse) coarse_head.forward(ws.m2, ws.p2, ws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL) : 0ULL, use_swa);
-            }
-        }
-        if (has_wide || has_pyr) {
-            ternary_pool_2x2(ws.m2, ws.m4, 1);
-            if (has_wide) {
-                ws.p4.build_stride1(ws.m4);
-                wide_head.forward(ws.m4, ws.p4, ws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL) : 0ULL, use_swa);
-            }
-            if (has_pyr) pyr_head.forward(ws.m4, ws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL) : 0ULL, use_swa);
-        }
-
         ws.scores.resize(cfg.num_classes);
         int best_y = 0;
         for (int y = 0; y < cfg.num_classes; ++y) {
@@ -293,14 +442,12 @@ struct UnifiedVisionTM {
                 add_v(shift_image(fl, 0, +2), 1);
             }
             if (tta_views >= 14) {
-                // Mix +/-1px Nyquist phase shifts + scale + +/-5 deg rotations!
                 add_v(shift_image(img, +1, +1), 1);
                 add_v(shift_image(fl,  +1, +1), 1);
                 add_v(affine_image_int(img, -5, 1060, 0, 0, 0, zero_border), 1);
                 add_v(affine_image_int(img, +5, 1060, 0, 0, 0, zero_border), 1);
             }
         } else if (tta_views >= 5) {
-            // Non-flip TTA for digits/kanji (pure shifts + slight +/-5 deg rotations!)
             add_v(shift_image(img, -1, 0), 1);
             add_v(shift_image(img, +1, 0), 1);
             add_v(shift_image(img, 0, -1), 1);
@@ -324,7 +471,7 @@ struct UnifiedVisionTM {
         return best_y;
     }
 
-    // Batch-level 6-head parallel backward: 1 OpenMP fork per batch of bN images (32x fewer barriers!)
+    // Batch-level parallel backward across all branches x 6 heads (12 heads on dual-view!)
     void backward_batch_and_update(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng) {
         const int jm = std::max(256, cfg.T_margin * 4);
         const int b_lim = cfg.T_margin * 32;
@@ -344,24 +491,23 @@ struct UnifiedVisionTM {
                 joint_bias[hardest_w] = std::clamp(joint_bias[hardest_w] - step, -b_lim, b_lim);
             }
         }
-        uint64_t h_seeds[6];
-        for (int h = 0; h < 6; ++h) h_seeds[h] = rng.next_u64();
+        const int total_h = static_cast<int>(branches.size()) * 6;
+        std::vector<uint64_t> h_seeds(total_h);
+        for (int h = 0; h < total_h; ++h) h_seeds[h] = rng.next_u64();
 
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(6)
-        for (int h = 0; h < 6; ++h) {
-            FastRNG hrng(h_seeds[h]);
+        const int nth = std::min(omp_get_max_threads(), total_h);
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nth)
+        for (int hi = 0; hi < total_h; ++hi) {
+            int br_i = hi / 6;
+            int h = hi % 6;
+            FastRNG hrng(h_seeds[hi]);
             for (int b = 0; b < bN; ++b) {
-                int tl = imgs[b].label;
-                if (h == 0 && has_hires)       hires_head.backward_and_update(tl, ws_arr[b].hires_c, hrng);
-                else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, ws_arr[b].hires2_c, hrng);
-                else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, ws_arr[b].mid_c, hrng);
-                else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, ws_arr[b].coarse_c, hrng);
-                else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, ws_arr[b].wide_c, hrng);
-                else if (h == 5 && has_pyr)    pyr_head.backward_and_update(tl, ws_arr[b].pyr_c, hrng);
+                branches[br_i].backward_head(h, imgs[b].label, ws_arr[b].br[br_i], hrng);
             }
         }
     }
 
+    // Joint Margin Refinement acting on the SINGLE SHARED VOTE across all branches and heads!
     void backward_batch_joint_refine(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng,
                                      int jt_margin, uint32_t p_num, uint32_t p_den, int w_max_lim) {
         std::vector<int> hw(bN, -1);
@@ -386,64 +532,51 @@ struct UnifiedVisionTM {
             joint_bias[tl]        = std::clamp(joint_bias[tl] + bstep, -blim, blim);
             joint_bias[hardest_w] = std::clamp(joint_bias[hardest_w] - bstep, -blim, blim);
         }
-        uint64_t h_seeds[6];
-        for (int h = 0; h < 6; ++h) h_seeds[h] = rng.next_u64();
+        const int total_h = static_cast<int>(branches.size()) * 6;
+        std::vector<uint64_t> h_seeds(total_h);
+        for (int h = 0; h < total_h; ++h) h_seeds[h] = rng.next_u64();
 
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(6)
-        for (int h = 0; h < 6; ++h) {
-            FastRNG hrng(h_seeds[h]);
+        const int nth = std::min(omp_get_max_threads(), total_h);
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nth)
+        for (int hi = 0; hi < total_h; ++hi) {
+            int br_i = hi / 6;
+            int h = hi % 6;
+            FastRNG hrng(h_seeds[hi]);
             for (int b = 0; b < bN; ++b) {
                 if (hw[b] < 0) continue;
-                int tl = imgs[b].label;
-                if (h == 0 && has_hires)       hires_head.update_joint_weights(tl, hw[b], ws_arr[b].hires_c, p_num, eff_dens[b], w_max_lim, hrng);
-                else if (h == 1 && has_hires2) hires2_head.update_joint_weights(tl, hw[b], ws_arr[b].hires2_c, p_num, eff_dens[b], w_max_lim, hrng);
-                else if (h == 2 && has_mid)    mid_head.update_joint_weights(tl, hw[b], ws_arr[b].mid_c, p_num, eff_dens[b], w_max_lim, hrng);
-                else if (h == 3 && has_coarse) coarse_head.update_joint_weights(tl, hw[b], ws_arr[b].coarse_c, p_num, eff_dens[b], w_max_lim, hrng);
-                else if (h == 4 && has_wide)   wide_head.update_joint_weights(tl, hw[b], ws_arr[b].wide_c, p_num, eff_dens[b], w_max_lim, hrng);
-                else if (h == 5 && has_pyr)    pyr_head.update_joint_weights(tl, hw[b], ws_arr[b].pyr_c, p_num, eff_dens[b], w_max_lim, hrng);
+                branches[br_i].joint_refine_head(h, imgs[b].label, hw[b], ws_arr[b].br[br_i],
+                                                 p_num, eff_dens[b], w_max_lim, hrng);
             }
         }
     }
 
-    // Single-sample convenience wrapper (used by unit tests)
     void backward_and_update(int true_label, const Workspace& ws, FastRNG& rng) {
         Image dummy; dummy.label = true_label;
         backward_batch_and_update(&dummy, &ws, 1, rng);
     }
 
     int total_clauses() const {
-        return (has_hires ? hires_head.K : 0) + (has_hires2 ? hires2_head.K : 0)
-             + (has_mid ? mid_head.K : 0) + (has_coarse ? coarse_head.K : 0)
-             + (has_wide ? wide_head.K : 0) + (has_pyr ? pyr_head.K : 0);
+        int tot = 0;
+        for (const auto& br : branches) tot += br.total_clauses();
+        return tot;
     }
 
     size_t train_state_bytes() const {
-        return (has_hires ? hires_head.bank.train_state_bytes() : 0)
-             + (has_hires2 ? hires2_head.bank.train_state_bytes() : 0)
-             + (has_mid ? mid_head.bank.train_state_bytes() : 0)
-             + (has_coarse ? coarse_head.bank.train_state_bytes() : 0)
-             + (has_wide ? wide_head.bank.train_state_bytes() : 0)
-             + (has_pyr ? pyr_head.bank.train_state_bytes() : 0);
+        size_t tot = 0;
+        for (const auto& br : branches) tot += br.train_state_bytes();
+        return tot;
     }
 
     size_t compact_inference_bytes() const {
-        return (has_hires ? hires_head.compact_inference_bytes() : 0)
-             + (has_hires2 ? hires2_head.compact_inference_bytes() : 0)
-             + (has_mid ? mid_head.compact_inference_bytes() : 0)
-             + (has_coarse ? coarse_head.compact_inference_bytes() : 0)
-             + (has_wide ? wide_head.compact_inference_bytes() : 0)
-             + (has_pyr ? pyr_head.compact_inference_bytes() : 0);
+        size_t tot = 0;
+        for (const auto& br : branches) tot += br.compact_inference_bytes();
+        return tot;
     }
 
     void save_checkpoint(const std::string& path) const {
         std::ofstream os(path, std::ios::binary);
         if (!os) throw std::runtime_error("Cannot open checkpoint for writing: " + path);
-        if (has_hires)  hires_head.save_bin(os);
-        if (has_hires2) hires2_head.save_bin(os);
-        if (has_mid)    mid_head.save_bin(os);
-        if (has_coarse) coarse_head.save_bin(os);
-        if (has_wide)   wide_head.save_bin(os);
-        if (has_pyr)    pyr_head.save_bin(os);
+        for (const auto& br : branches) br.save_bin(os);
         os.write(reinterpret_cast<const char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
         os.write(reinterpret_cast<const char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
         os.write(reinterpret_cast<const char*>(&joint_swa_count), sizeof(int));
@@ -452,12 +585,7 @@ struct UnifiedVisionTM {
     void load_checkpoint(const std::string& path) {
         std::ifstream is(path, std::ios::binary);
         if (!is) throw std::runtime_error("Cannot open checkpoint for reading: " + path);
-        if (has_hires)  hires_head.load_bin(is);
-        if (has_hires2) hires2_head.load_bin(is);
-        if (has_mid)    mid_head.load_bin(is);
-        if (has_coarse) coarse_head.load_bin(is);
-        if (has_wide)   wide_head.load_bin(is);
-        if (has_pyr)    pyr_head.load_bin(is);
+        for (auto& br : branches) br.load_bin(is);
         is.read(reinterpret_cast<char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
         is.read(reinterpret_cast<char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
         is.read(reinterpret_cast<char*>(&joint_swa_count), sizeof(int));

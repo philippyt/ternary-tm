@@ -368,10 +368,18 @@ int main(int argc, char** argv) {
 
     std::cout << "[UTM-Vision] " << cfg.H << "x" << cfg.W << "x" << cfg.C << " (" << cfg.num_classes << " cls)"
               << " | N_tr=" << n_train << " N_ev=" << n_eval << (val_split > 0 ? " [VAL]" : " [TEST]")
-              << " | view=" << cfg.view_mode << (cfg.dense_k5 ? "+k5" : "")
+              << " | view=";
+    if (cfg.view_mode == 2 && model.branches.size() == 2) {
+        std::cout << "dual(V0:" << model.branches[0].total_clauses() << "/T=" << model.branches[0].T_branch
+                  << "+V1:" << model.branches[1].total_clauses() << "/T=" << model.branches[1].T_branch << ")";
+    } else {
+        std::cout << cfg.view_mode;
+    }
+    const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 4);
+    std::cout << (cfg.dense_k5 ? "+k5" : "")
               << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()
               << " | TrainTA=" << std::fixed << std::setprecision(2) << (model.train_state_bytes() / 1048576.0) << " MB"
-              << " | T=" << cfg.T_margin << " S=" << cfg.spec_den << " drop=" << cfg.drop_num << "/" << cfg.drop_den
+              << " | T=" << cfg.T_margin << " jm=" << jt_margin << " S=" << cfg.spec_den << " drop=" << cfg.drop_num << "/" << cfg.drop_den
               << " | aug(flip=" << flip << ",sh=" << max_shift << ",deg=" << max_deg << ",jit=" << jitter << ",cut=" << cutout << ")"
               << " | subspace=" << cfg.use_subspace_routing << " | threads=" << threads << "\n" << std::flush;
 
@@ -410,7 +418,6 @@ int main(int argc, char** argv) {
         return 100.0 * ok / std::max(1, n_eval);
     };
 
-    const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 4);
     auto t0 = std::chrono::steady_clock::now();
     double best_1x = 0.0;
 
