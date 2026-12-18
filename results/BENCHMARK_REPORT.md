@@ -2,7 +2,7 @@
 
 - **Engine:** `unified_tm` (`UnifiedVisionTM` Dual-View 60/40 + Bit-Exact Harley-Seal CSA for vision; `SparseFuzzyTM` inverted-index for sparse text/tabular)
 - **Hardware:** `AMD Ryzen 7 9800X3D 8-Core Processor` (`8` threads, `/arch:AVX2`, 100% pure integer)
-- **Git Hash:** `5c896d8`
+- **Git Hash:** `1a1a039`
 - **Protocol:** 3 fixed seeds (`42, 101, 202`), held-out validation split, test evaluated once at pre-fixed final round (zero peak picking). All raw logs/scores in `results/raw/`, figures in `results/plots/`.
 
 ## 0. Bit-Exact Reproducibility Verification
@@ -19,6 +19,9 @@
 | MNIST | `Dual-View CSA` | 99.47 ± 0.01 | 99.49 ± 0.02 | 99.30 ± 0.02 | **99.36 ± 0.03** | 99.92 ± 0.02 | 100.00 ± 0.00 | 99.35 ± 0.03 | 98.3 / 99.8 |
 | Kuzushiji-MNIST | `Dual-View CSA` | 99.15 ± 0.04 | 99.21 ± 0.01 | 96.29 ± 0.06 | **96.43 ± 0.04** | 98.29 ± 0.04 | 99.49 ± 0.02 | 96.42 ± 0.04 | 88.7 / 99.1 |
 | Fashion-MNIST | `Dual-View CSA` | 91.67 ± 0.16 | 91.71 ± 0.17 | 91.19 ± 0.07 | **91.25 ± 0.10** | 97.66 ± 0.02 | 99.82 ± 0.02 | 91.12 ± 0.12 | 67.3 / 99.1 |
+| IMDb Sentiment | `SparseFuzzyTM` | 91.35 ± 0.63 | — | 89.28 ± 0.10 | **89.28 ± 0.10** | 100.00 ± 0.00 | 100.00 ± 0.00 | 89.28 ± 0.10 | 88.8 / 89.7 |
+| Amazon Sales (20% Train Noise, Clean Test) | `SparseFuzzyTM` | 81.63 ± 0.33 | — | 98.32 ± 0.23 | **98.32 ± 0.23** | 99.45 ± 0.10 | 100.00 ± 0.00 | 63.24 ± 2.03 | 0.0 / 99.4 |
+| Amazon Sales (20% Train+Test Noise, FPTM Protocol) | `SparseFuzzyTM` | 82.50 ± 0.64 | — | 83.01 ± 0.40 | **83.01 ± 0.40** | 87.84 ± 0.20 | 100.00 ± 0.00 | 41.32 ± 0.97 | 2.5 / 97.2 |
 
 ## 2. Efficiency & Footprint
 
@@ -27,6 +30,9 @@
 | MNIST | 28,000 | 43.4 ± 0.1 | 18.49 | 5.22 ± 0.01 | 43,752,581 | 235.4 ± 0.3 | 233.9 ± 14.9 | 11.70 ± 0.75 | 4665 (0.21 ms) | 509 (1.97 ms) |
 | Kuzushiji-MNIST | 28,000 | 46.9 ± 0.0 | 18.49 | 5.40 ± 0.00 | 45,284,469 | 234.4 ± 0.6 | 263.6 ± 28.9 | 13.18 ± 1.44 | 4268 (0.24 ms) | 501 (2.00 ms) |
 | Fashion-MNIST | 28,000 | 47.6 ± 0.0 | 18.49 | 5.44 ± 0.00 | 45,614,384 | 227.6 ± 4.9 | 346.0 ± 33.2 | 14.42 ± 1.38 | 4787 (0.21 ms) | 471 (2.12 ms) |
+| IMDb Sentiment | 1,000 | 67.6 ± 0.4 | 62.50 | 0.20 ± 0.00 | 1,654,264 | 107.1 ± 0.1 | 18.5 ± 1.3 | 0.92 ± 0.07 | 1410734 (0.00 ms) | — |
+| Amazon Sales (20% Train Noise, Clean Test) | 400 | 56.1 ± 0.6 | 1.05 | 0.07 ± 0.00 | 560,504 | 6.9 ± 0.0 | 0.3 ± 0.0 | 0.01 ± 0.00 | 7004821 (0.00 ms) | — |
+| Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 400 | 55.7 ± 0.4 | 1.05 | 0.07 ± 0.00 | 557,272 | 6.9 ± 0.0 | 0.3 ± 0.0 | 0.01 ± 0.00 | 8068676 (0.00 ms) | — |
 
 ## 3. Inside the Model (Sparsity, Kleene-0 Unknown Rate, LOO Ablation & Abstention)
 
@@ -35,6 +41,9 @@
 | MNIST | 6530 (23.3%) | 46.5% | V0: +0.12% / V1: +0.12% | mid:+0.03%, hires2:+0.02%, coarse:+0.02% | 100.00 ± 0.00% | 100.00 ± 0.00% | 100.00 ± 0.00% |
 | Kuzushiji-MNIST | 5656 (20.2%) | 41.0% | V0: +2.08% / V1: +0.26% | coarse:+0.39%, pyr:+0.21%, mid:+0.20% | 99.43 ± 0.03% | 99.76 ± 0.01% | 99.86 ± 0.01% |
 | Fashion-MNIST | 6251 (22.3%) | 40.8% | V0: +5.11% / V1: +8.22% | hires:+2.12%, coarse:+1.26%, mid:+1.25% | 95.29 ± 0.16% | 97.60 ± 0.14% | 98.77 ± 0.07% |
+| IMDb Sentiment | 346 (34.6%) | 99.7% | Single Sparse | avg_nnz=179.3 | 92.64 ± 0.11% | 95.04 ± 0.12% | 96.59 ± 0.14% |
+| Amazon Sales (20% Train Noise, Clean Test) | 50 (12.5%) | 99.9% | Single Sparse | avg_nnz=3.0 | 99.84 ± 0.03% | 99.93 ± 0.10% | 100.00 ± 0.00% |
+| Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 49 (12.2%) | 99.9% | Single Sparse | avg_nnz=3.0 | 87.62 ± 0.21% | 90.23 ± 0.20% | 91.60 ± 0.32% |
 
 ## 4. Reproducibility Ledger (Git Hash, Seeds, Model SHA-256, Full Config)
 
@@ -49,6 +58,15 @@
 | Fashion-MNIST | 42 | `5c896d8` | 91.70 / 91.58 | 91.14 / 91.34 | `1daa517b38c252ac` | `--preset small --clauses 28000 --view 2 --k5 1 --batch 32 --T 5200 --jt-margin 20800 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 0 --cutout 4 --epochs 16 --jr-epochs 8 --tta 10` |
 | Fashion-MNIST | 101 | `5c896d8` | 91.84 / 91.94 | 91.14 / 91.11 | `0437cc0a1ce27696` | `--preset small --clauses 28000 --view 2 --k5 1 --batch 32 --T 5200 --jt-margin 20800 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 0 --cutout 4 --epochs 16 --jr-epochs 8 --tta 10` |
 | Fashion-MNIST | 202 | `5c896d8` | 91.46 / 91.60 | 91.28 / 91.30 | `300f836c68d561f1` | `--preset small --clauses 28000 --view 2 --k5 1 --batch 32 --T 5200 --jt-margin 20800 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 0 --cutout 4 --epochs 16 --jr-epochs 8 --tta 10` |
+| IMDb Sentiment | 42 | `1a1a039` | 90.48 / — | 89.34 / — | `84b08fe860796d8b` | `--clauses 1000 --T 400 --S 32 --max-inc 1500 --grade-cap 64 --min-match 1 --drop-den 4 --fdrop-den 4 --w-max 128 --epochs 16 --jr-epochs 4` |
+| IMDb Sentiment | 101 | `1a1a039` | 91.60 / — | 89.36 / — | `8f4fd480b0a9a843` | `--clauses 1000 --T 400 --S 32 --max-inc 1500 --grade-cap 64 --min-match 1 --drop-den 4 --fdrop-den 4 --w-max 128 --epochs 16 --jr-epochs 4` |
+| IMDb Sentiment | 202 | `1a1a039` | 91.96 / — | 89.14 / — | `3ec5581f9207bc08` | `--clauses 1000 --T 400 --S 32 --max-inc 1500 --grade-cap 64 --min-match 1 --drop-den 4 --fdrop-den 4 --w-max 128 --epochs 16 --jr-epochs 4` |
+| Amazon Sales (20% Train Noise, Clean Test) | 42 | `1a1a039` | 81.20 / — | 98.01 / — | `f1a09f9b401e095a` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
+| Amazon Sales (20% Train Noise, Clean Test) | 101 | `1a1a039` | 82.00 / — | 98.55 / — | `97c571ef01de9710` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
+| Amazon Sales (20% Train Noise, Clean Test) | 202 | `1a1a039` | 81.70 / — | 98.39 / — | `d135950894298ddd` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
+| Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 42 | `1a1a039` | 82.00 / — | 82.46 / — | `1b6217bc96f3b9ca` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
+| Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 101 | `1a1a039` | 83.40 / — | 83.14 / — | `e3ff5a94d589d127` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
+| Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 202 | `1a1a039` | 82.10 / — | 83.42 / — | `9053173b4bf07111` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
 
 ## 7. Per-Class Accuracy Breakdown (Test Set, Mean Over 3 Seeds)
 
@@ -66,3 +84,18 @@
 | T-shirt | Trouser | Pullover | Dress | Coat | Sandal | Shirt | Sneaker | Bag | Boot |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 86.87% | 98.30% | 88.63% | 93.90% | 87.87% | 98.10% | 67.33% | 97.27% | 99.13% | 95.10% |
+
+### IMDb Sentiment
+| Neg | Pos |
+|---:|---:|
+| 89.58% | 88.99% |
+
+### Amazon Sales (20% Train Noise, Clean Test)
+| 1-star | 2-star | 3-star | 4-star | 5-star |
+|---:|---:|---:|---:|---:|
+| 0.00% | 84.31% | 96.76% | 99.00% | 52.38% |
+
+### Amazon Sales (20% Train+Test Noise, FPTM Protocol)
+| 1-star | 2-star | 3-star | 4-star | 5-star |
+|---:|---:|---:|---:|---:|
+| 2.45% | 10.91% | 83.33% | 97.22% | 6.90% |

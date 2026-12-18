@@ -1,0 +1,12 @@
+{
+  "n_samples": 3660,
+  "total_clauses": 400,
+  "avg_lits_per_clause": 56.8825,
+  "train_ta_bytes": 1105600,
+  "stripped_bytes": 71059,
+  "stripped_bits": 568472,
+  "active_clauses_mean": 53.0899,
+  "active_clauses_pct": 13.2725,
+  "kleene_zero_pct": 99.8911,
+  "avg_active_features": 3.0000
+}

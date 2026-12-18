@@ -1,0 +1,8 @@
+[UTM-Sparse] N_tr=9980 N_val=1000 N_te=3660 D=2754 cls=5 K=400 T=200 S=32 L=200 cap=16 mm=1 drop=1/4 fdrop=1/8
+  Ep  1 [TR] | raw=75.77% | swa=75.77% | lits=270 | stripped=3.5 KB | 0.0s
+  Ep  5 [TR] | raw=76.99% | swa=76.99% | lits=4202 | stripped=15.0 KB | 0.1s
+  Ep 10 [TR] | raw=88.28% | swa=88.83% | lits=13312 | stripped=41.7 KB | 0.2s
+  Ep 15 [TR] | raw=93.03% | swa=94.51% | lits=21172 | stripped=64.8 KB | 0.2s
+  Ep 16 [TR] | raw=92.92% | swa=95.36% | lits=22287 | stripped=68.0 KB | 0.3s
+  Ep 20 [JR] | raw=97.68% | swa=98.01% | lits=22287 | stripped=68.0 KB | 0.3s
+[FINAL] val=81.20% | test=98.01% | stripped=68.0 KB | PeakRSS=7.0 MB

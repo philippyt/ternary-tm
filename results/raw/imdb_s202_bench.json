@@ -1,0 +1,12 @@
+{
+  "task": "sparse", "seed": 202, "threads": 8,
+  "n_train": 22500, "n_val": 2500, "n_test": 25000,
+  "K": 1000, "avg_lits": 67.0830,
+  "train_ta_bytes": 65539000,
+  "stripped_bytes": 205249,
+  "stripped_bits": 1641992,
+  "total_train_s": 20.0605, "sec_per_ep": 1.0030,
+  "peak_rss_mb": 107.1680,
+  "val_1x": 91.9600, "test_1x": 89.1400,
+  "inf_1x_s": 0.0287, "inf_1x_ips": 869795.1458, "inf_1x_ms": 0.0011
+}

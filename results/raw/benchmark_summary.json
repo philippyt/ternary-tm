@@ -2,7 +2,7 @@
   "meta": {
     "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
     "threads": 8,
-    "git_hash": "5c896d8"
+    "git_hash": "1a1a039"
   },
   "datasets": {
     "mnist": {
@@ -6596,6 +6596,2517 @@
                 37,
                 0,
                 955
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "imdb": {
+      "display": "IMDb Sentiment",
+      "task": "sparse",
+      "num_classes": 2,
+      "val_split": 2500,
+      "config": "--clauses 1000 --T 400 --S 32 --max-inc 1500 --grade-cap 64 --min-match 1 --drop-den 4 --fdrop-den 4 --w-max 128 --epochs 16 --jr-epochs 4",
+      "runs": {
+        "42": {
+          "status": "ok",
+          "seed": 42,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "84b08fe860796d8b7d4ae0053ad2e7072d268add1280468bc7b59b88effce7f5",
+          "wall_s": 17.6,
+          "bench": {
+            "task": "sparse",
+            "seed": 42,
+            "threads": 8,
+            "n_train": 22500,
+            "n_val": 2500,
+            "n_test": 25000,
+            "K": 1000,
+            "avg_lits": 68.129,
+            "train_ta_bytes": 65539000,
+            "stripped_bytes": 208387,
+            "stripped_bits": 1667096,
+            "total_train_s": 16.7665,
+            "sec_per_ep": 0.8383,
+            "peak_rss_mb": 107.043,
+            "val_1x": 90.48,
+            "test_1x": 89.344,
+            "inf_1x_s": 0.0147,
+            "inf_1x_ips": 1702127.6596,
+            "inf_1x_ms": 0.0006
+          },
+          "diag": {
+            "n_samples": 25000,
+            "total_clauses": 1000,
+            "avg_lits_per_clause": 68.129,
+            "train_ta_bytes": 65539000,
+            "stripped_bytes": 208387,
+            "stripped_bits": 1667096,
+            "active_clauses_mean": 346.7796,
+            "active_clauses_pct": 34.678,
+            "kleene_zero_pct": 99.7264,
+            "avg_active_features": 179.2954
+          },
+          "val_1x": {
+            "top1": 90.48,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 90.4777999909099,
+            "per_class_acc": [
+              89.17,
+              91.78
+            ],
+            "per_class_min": 89.17401764234162,
+            "per_class_max": 91.77972865123704,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 93.77777777777779
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 96.0
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 97.48571428571428
+              }
+            },
+            "cm": [
+              [
+                1112,
+                135
+              ],
+              [
+                103,
+                1150
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 90.48,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 90.4777999909099,
+            "per_class_acc": [
+              89.17,
+              91.78
+            ],
+            "per_class_min": 89.17401764234162,
+            "per_class_max": 91.77972865123704,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 93.77777777777779
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 96.0
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 97.48571428571428
+              }
+            },
+            "cm": [
+              [
+                1112,
+                135
+              ],
+              [
+                103,
+                1150
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 89.344,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 89.34394653218612,
+            "per_class_acc": [
+              89.12,
+              89.57
+            ],
+            "per_class_min": 89.12,
+            "per_class_max": 89.568,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.963999999999999,
+                "coverage_pct": 90.036,
+                "answered_acc": 92.66071349238084
+              },
+              "ab20": {
+                "abstention_pct": 19.968000000000004,
+                "coverage_pct": 80.032,
+                "answered_acc": 95.12694922031187
+              },
+              "ab30": {
+                "abstention_pct": 29.971999999999994,
+                "coverage_pct": 70.028,
+                "answered_acc": 96.76129548180728
+              }
+            },
+            "cm": [
+              [
+                11140,
+                1360
+              ],
+              [
+                1304,
+                11196
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 89.344,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 89.34394653218612,
+            "per_class_acc": [
+              89.12,
+              89.57
+            ],
+            "per_class_min": 89.12,
+            "per_class_max": 89.568,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.963999999999999,
+                "coverage_pct": 90.036,
+                "answered_acc": 92.66071349238084
+              },
+              "ab20": {
+                "abstention_pct": 19.968000000000004,
+                "coverage_pct": 80.032,
+                "answered_acc": 95.12694922031187
+              },
+              "ab30": {
+                "abstention_pct": 29.971999999999994,
+                "coverage_pct": 70.028,
+                "answered_acc": 96.76129548180728
+              }
+            },
+            "cm": [
+              [
+                11140,
+                1360
+              ],
+              [
+                1304,
+                11196
+              ]
+            ]
+          }
+        },
+        "101": {
+          "status": "ok",
+          "seed": 101,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "8f4fd480b0a9a8439e4c6173eb293717e3af93bf31ed7ae4f6179a6ac149070f",
+          "wall_s": 19.46,
+          "bench": {
+            "task": "sparse",
+            "seed": 101,
+            "threads": 8,
+            "n_train": 22500,
+            "n_val": 2500,
+            "n_test": 25000,
+            "K": 1000,
+            "avg_lits": 67.571,
+            "train_ta_bytes": 65539000,
+            "stripped_bytes": 206713,
+            "stripped_bits": 1653704,
+            "total_train_s": 18.5548,
+            "sec_per_ep": 0.9277,
+            "peak_rss_mb": 107.082,
+            "val_1x": 91.6,
+            "test_1x": 89.364,
+            "inf_1x_s": 0.0151,
+            "inf_1x_ips": 1660280.1225,
+            "inf_1x_ms": 0.0006
+          },
+          "diag": {
+            "n_samples": 25000,
+            "total_clauses": 1000,
+            "avg_lits_per_clause": 67.571,
+            "train_ta_bytes": 65539000,
+            "stripped_bytes": 206713,
+            "stripped_bits": 1653704,
+            "active_clauses_mean": 336.1749,
+            "active_clauses_pct": 33.6175,
+            "kleene_zero_pct": 99.7264,
+            "avg_active_features": 179.2954
+          },
+          "val_1x": {
+            "top1": 91.60000000000001,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 91.59862351847727,
+            "per_class_acc": [
+              90.54,
+              92.66
+            ],
+            "per_class_min": 90.53728949478749,
+            "per_class_max": 92.65762170790104,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.920000000000002,
+                "coverage_pct": 90.08,
+                "answered_acc": 94.44937833037301
+              },
+              "ab20": {
+                "abstention_pct": 19.959999999999994,
+                "coverage_pct": 80.04,
+                "answered_acc": 96.20189905047476
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 97.48571428571428
+              }
+            },
+            "cm": [
+              [
+                1129,
+                118
+              ],
+              [
+                92,
+                1161
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 91.60000000000001,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 91.59862351847727,
+            "per_class_acc": [
+              90.54,
+              92.66
+            ],
+            "per_class_min": 90.53728949478749,
+            "per_class_max": 92.65762170790104,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.920000000000002,
+                "coverage_pct": 90.08,
+                "answered_acc": 94.44937833037301
+              },
+              "ab20": {
+                "abstention_pct": 19.959999999999994,
+                "coverage_pct": 80.04,
+                "answered_acc": 96.20189905047476
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 97.48571428571428
+              }
+            },
+            "cm": [
+              [
+                1129,
+                118
+              ],
+              [
+                92,
+                1161
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 89.364,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 89.36396240798874,
+            "per_class_acc": [
+              89.55,
+              89.18
+            ],
+            "per_class_min": 89.176,
+            "per_class_max": 89.552,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.984000000000009,
+                "coverage_pct": 90.01599999999999,
+                "answered_acc": 92.76573053679346
+              },
+              "ab20": {
+                "abstention_pct": 19.98400000000001,
+                "coverage_pct": 80.01599999999999,
+                "answered_acc": 95.12097580483903
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 96.61142857142858
+              }
+            },
+            "cm": [
+              [
+                11194,
+                1306
+              ],
+              [
+                1353,
+                11147
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 89.364,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 89.36396240798874,
+            "per_class_acc": [
+              89.55,
+              89.18
+            ],
+            "per_class_min": 89.176,
+            "per_class_max": 89.552,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.984000000000009,
+                "coverage_pct": 90.01599999999999,
+                "answered_acc": 92.76573053679346
+              },
+              "ab20": {
+                "abstention_pct": 19.98400000000001,
+                "coverage_pct": 80.01599999999999,
+                "answered_acc": 95.12097580483903
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 96.61142857142858
+              }
+            },
+            "cm": [
+              [
+                11194,
+                1306
+              ],
+              [
+                1353,
+                11147
+              ]
+            ]
+          }
+        },
+        "202": {
+          "status": "ok",
+          "seed": 202,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "3ec5581f9207bc08529af443393461dccce4ae1b8fca61eb1997ede9932c5b2b",
+          "wall_s": 21.18,
+          "bench": {
+            "task": "sparse",
+            "seed": 202,
+            "threads": 8,
+            "n_train": 22500,
+            "n_val": 2500,
+            "n_test": 25000,
+            "K": 1000,
+            "avg_lits": 67.083,
+            "train_ta_bytes": 65539000,
+            "stripped_bytes": 205249,
+            "stripped_bits": 1641992,
+            "total_train_s": 20.0605,
+            "sec_per_ep": 1.003,
+            "peak_rss_mb": 107.168,
+            "val_1x": 91.96,
+            "test_1x": 89.14,
+            "inf_1x_s": 0.0287,
+            "inf_1x_ips": 869795.1458,
+            "inf_1x_ms": 0.0011
+          },
+          "diag": {
+            "n_samples": 25000,
+            "total_clauses": 1000,
+            "avg_lits_per_clause": 67.083,
+            "train_ta_bytes": 65539000,
+            "stripped_bytes": 205249,
+            "stripped_bits": 1641992,
+            "active_clauses_mean": 354.6188,
+            "active_clauses_pct": 35.4619,
+            "kleene_zero_pct": 99.7264,
+            "avg_active_features": 179.2954
+          },
+          "val_1x": {
+            "top1": 91.96,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 91.95993696590581,
+            "per_class_acc": [
+              91.9,
+              92.02
+            ],
+            "per_class_min": 91.90056134723336,
+            "per_class_max": 92.01915403032721,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 94.57777777777778
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 96.5
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 97.65714285714286
+              }
+            },
+            "cm": [
+              [
+                1146,
+                101
+              ],
+              [
+                100,
+                1153
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 91.96,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 91.95993696590581,
+            "per_class_acc": [
+              91.9,
+              92.02
+            ],
+            "per_class_min": 91.90056134723336,
+            "per_class_max": 92.01915403032721,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 94.57777777777778
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 96.5
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 97.65714285714286
+              }
+            },
+            "cm": [
+              [
+                1146,
+                101
+              ],
+              [
+                100,
+                1153
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 89.14,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 89.13908870872156,
+            "per_class_acc": [
+              90.06,
+              88.22
+            ],
+            "per_class_min": 88.224,
+            "per_class_max": 90.056,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.992000000000004,
+                "coverage_pct": 90.008,
+                "answered_acc": 92.49400053328593
+              },
+              "ab20": {
+                "abstention_pct": 19.99600000000001,
+                "coverage_pct": 80.00399999999999,
+                "answered_acc": 94.86525673716314
+              },
+              "ab30": {
+                "abstention_pct": 29.988,
+                "coverage_pct": 70.012,
+                "answered_acc": 96.41204364966006
+              }
+            },
+            "cm": [
+              [
+                11257,
+                1243
+              ],
+              [
+                1472,
+                11028
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 89.14,
+            "top2": 100.0,
+            "top5": 100.0,
+            "macro_f1": 89.13908870872156,
+            "per_class_acc": [
+              90.06,
+              88.22
+            ],
+            "per_class_min": 88.224,
+            "per_class_max": 90.056,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.992000000000004,
+                "coverage_pct": 90.008,
+                "answered_acc": 92.49400053328593
+              },
+              "ab20": {
+                "abstention_pct": 19.99600000000001,
+                "coverage_pct": 80.00399999999999,
+                "answered_acc": 94.86525673716314
+              },
+              "ab30": {
+                "abstention_pct": 29.988,
+                "coverage_pct": 70.012,
+                "answered_acc": 96.41204364966006
+              }
+            },
+            "cm": [
+              [
+                11257,
+                1243
+              ],
+              [
+                1472,
+                11028
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "amazon_clean": {
+      "display": "Amazon Sales (20% Train Noise, Clean Test)",
+      "task": "sparse",
+      "num_classes": 5,
+      "val_split": 1000,
+      "config": "--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4",
+      "runs": {
+        "42": {
+          "status": "ok",
+          "seed": 42,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "f1a09f9b401e095a65f47491daf2fa80fd2f7b60b1ea7a2b3168baa545529092",
+          "wall_s": 0.31,
+          "bench": {
+            "task": "sparse",
+            "seed": 42,
+            "threads": 8,
+            "n_train": 9980,
+            "n_val": 1000,
+            "n_test": 3660,
+            "K": 400,
+            "avg_lits": 55.7175,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69661,
+            "stripped_bits": 557288,
+            "total_train_s": 0.2575,
+            "sec_per_ep": 0.0129,
+            "peak_rss_mb": 6.9609,
+            "val_1x": 81.2,
+            "test_1x": 98.0055,
+            "inf_1x_s": 0.0004,
+            "inf_1x_ips": 9242424.2424,
+            "inf_1x_ms": 0.0001
+          },
+          "diag": {
+            "n_samples": 3660,
+            "total_clauses": 400,
+            "avg_lits_per_clause": 55.7175,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69661,
+            "stripped_bits": 557288,
+            "active_clauses_mean": 48.7402,
+            "active_clauses_pct": 12.185,
+            "kleene_zero_pct": 99.8911,
+            "avg_active_features": 3.0
+          },
+          "val_1x": {
+            "top1": 81.2,
+            "top2": 87.1,
+            "top5": 100.0,
+            "macro_f1": 39.823708725983266,
+            "per_class_acc": [
+              0.0,
+              1.92,
+              85.84,
+              95.91,
+              16.33
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 95.90551181102362,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 86.44444444444444
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 89.0
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 90.57142857142857
+              }
+            },
+            "cm": [
+              [
+                0,
+                1,
+                6,
+                28,
+                3
+              ],
+              [
+                2,
+                1,
+                12,
+                37,
+                0
+              ],
+              [
+                1,
+                1,
+                194,
+                26,
+                4
+              ],
+              [
+                0,
+                3,
+                15,
+                609,
+                8
+              ],
+              [
+                2,
+                0,
+                7,
+                32,
+                8
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 81.2,
+            "top2": 87.1,
+            "top5": 100.0,
+            "macro_f1": 39.823708725983266,
+            "per_class_acc": [
+              0.0,
+              1.92,
+              85.84,
+              95.91,
+              16.33
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 95.90551181102362,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 86.44444444444444
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 89.0
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 90.57142857142857
+              }
+            },
+            "cm": [
+              [
+                0,
+                1,
+                6,
+                28,
+                3
+              ],
+              [
+                2,
+                1,
+                12,
+                37,
+                0
+              ],
+              [
+                1,
+                1,
+                194,
+                26,
+                4
+              ],
+              [
+                0,
+                3,
+                15,
+                609,
+                8
+              ],
+              [
+                2,
+                0,
+                7,
+                32,
+                8
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 98.00546448087431,
+            "top2": 99.31693989071039,
+            "top5": 100.0,
+            "macro_f1": 61.182761002515875,
+            "per_class_acc": [
+              0.0,
+              76.47,
+              96.18,
+              98.85,
+              42.86
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 98.84601514605122,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.863387978142086,
+                "coverage_pct": 90.13661202185791,
+                "answered_acc": 99.87875113670809
+              },
+              "ab20": {
+                "abstention_pct": 19.80874316939891,
+                "coverage_pct": 80.19125683060109,
+                "answered_acc": 100.0
+              },
+              "ab30": {
+                "abstention_pct": 29.80874316939891,
+                "coverage_pct": 70.19125683060109,
+                "answered_acc": 100.0
+              }
+            },
+            "cm": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                13,
+                0,
+                4,
+                0
+              ],
+              [
+                4,
+                0,
+                830,
+                26,
+                3
+              ],
+              [
+                0,
+                3,
+                23,
+                2741,
+                6
+              ],
+              [
+                0,
+                0,
+                0,
+                4,
+                3
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 98.00546448087431,
+            "top2": 99.31693989071039,
+            "top5": 100.0,
+            "macro_f1": 61.182761002515875,
+            "per_class_acc": [
+              0.0,
+              76.47,
+              96.18,
+              98.85,
+              42.86
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 98.84601514605122,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.863387978142086,
+                "coverage_pct": 90.13661202185791,
+                "answered_acc": 99.87875113670809
+              },
+              "ab20": {
+                "abstention_pct": 19.80874316939891,
+                "coverage_pct": 80.19125683060109,
+                "answered_acc": 100.0
+              },
+              "ab30": {
+                "abstention_pct": 29.80874316939891,
+                "coverage_pct": 70.19125683060109,
+                "answered_acc": 100.0
+              }
+            },
+            "cm": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                13,
+                0,
+                4,
+                0
+              ],
+              [
+                4,
+                0,
+                830,
+                26,
+                3
+              ],
+              [
+                0,
+                3,
+                23,
+                2741,
+                6
+              ],
+              [
+                0,
+                0,
+                0,
+                4,
+                3
+              ]
+            ]
+          }
+        },
+        "101": {
+          "status": "ok",
+          "seed": 101,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "97c571ef01de97108434f2d6bf82ea21764ceec21544f5524c1e176ea70bbede",
+          "wall_s": 0.31,
+          "bench": {
+            "task": "sparse",
+            "seed": 101,
+            "threads": 8,
+            "n_train": 9980,
+            "n_val": 1000,
+            "n_test": 3660,
+            "K": 400,
+            "avg_lits": 56.8825,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 71059,
+            "stripped_bits": 568472,
+            "total_train_s": 0.2617,
+            "sec_per_ep": 0.0131,
+            "peak_rss_mb": 6.9023,
+            "val_1x": 82.0,
+            "test_1x": 98.5519,
+            "inf_1x_s": 0.0007,
+            "inf_1x_ips": 5404607.2061,
+            "inf_1x_ms": 0.0002
+          },
+          "diag": {
+            "n_samples": 3660,
+            "total_clauses": 400,
+            "avg_lits_per_clause": 56.8825,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 71059,
+            "stripped_bits": 568472,
+            "active_clauses_mean": 53.0899,
+            "active_clauses_pct": 13.2725,
+            "kleene_zero_pct": 99.8911,
+            "avg_active_features": 3.0
+          },
+          "val_1x": {
+            "top1": 82.0,
+            "top2": 87.6,
+            "top5": 100.0,
+            "macro_f1": 41.03142756451238,
+            "per_class_acc": [
+              2.63,
+              11.54,
+              88.05,
+              96.38,
+              4.08
+            ],
+            "per_class_min": 2.6315789473684212,
+            "per_class_max": 96.37795275590551,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 86.44444444444444
+              },
+              "ab20": {
+                "abstention_pct": 19.89999999999999,
+                "coverage_pct": 80.10000000000001,
+                "answered_acc": 88.88888888888889
+              },
+              "ab30": {
+                "abstention_pct": 29.400000000000006,
+                "coverage_pct": 70.6,
+                "answered_acc": 90.79320113314448
+              }
+            },
+            "cm": [
+              [
+                1,
+                0,
+                5,
+                29,
+                3
+              ],
+              [
+                0,
+                6,
+                13,
+                33,
+                0
+              ],
+              [
+                3,
+                1,
+                199,
+                22,
+                1
+              ],
+              [
+                0,
+                3,
+                17,
+                612,
+                3
+              ],
+              [
+                0,
+                1,
+                8,
+                38,
+                2
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 82.0,
+            "top2": 87.6,
+            "top5": 100.0,
+            "macro_f1": 41.03142756451238,
+            "per_class_acc": [
+              2.63,
+              11.54,
+              88.05,
+              96.38,
+              4.08
+            ],
+            "per_class_min": 2.6315789473684212,
+            "per_class_max": 96.37795275590551,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 86.44444444444444
+              },
+              "ab20": {
+                "abstention_pct": 19.89999999999999,
+                "coverage_pct": 80.10000000000001,
+                "answered_acc": 88.88888888888889
+              },
+              "ab30": {
+                "abstention_pct": 29.400000000000006,
+                "coverage_pct": 70.6,
+                "answered_acc": 90.79320113314448
+              }
+            },
+            "cm": [
+              [
+                1,
+                0,
+                5,
+                29,
+                3
+              ],
+              [
+                0,
+                6,
+                13,
+                33,
+                0
+              ],
+              [
+                3,
+                1,
+                199,
+                22,
+                1
+              ],
+              [
+                0,
+                3,
+                17,
+                612,
+                3
+              ],
+              [
+                0,
+                1,
+                8,
+                38,
+                2
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 98.55191256830601,
+            "top2": 99.48087431693989,
+            "top5": 100.0,
+            "macro_f1": 62.516941705389875,
+            "per_class_acc": [
+              0.0,
+              100.0,
+              97.91,
+              98.85,
+              57.14
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 100.0,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 99.81785063752277
+              },
+              "ab20": {
+                "abstention_pct": 19.86338797814207,
+                "coverage_pct": 80.13661202185793,
+                "answered_acc": 99.79543129901126
+              },
+              "ab30": {
+                "abstention_pct": 29.78142076502732,
+                "coverage_pct": 70.21857923497268,
+                "answered_acc": 100.0
+              }
+            },
+            "cm": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                17,
+                0,
+                0,
+                0
+              ],
+              [
+                2,
+                0,
+                845,
+                16,
+                0
+              ],
+              [
+                0,
+                10,
+                12,
+                2741,
+                10
+              ],
+              [
+                0,
+                0,
+                3,
+                0,
+                4
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 98.55191256830601,
+            "top2": 99.48087431693989,
+            "top5": 100.0,
+            "macro_f1": 62.516941705389875,
+            "per_class_acc": [
+              0.0,
+              100.0,
+              97.91,
+              98.85,
+              57.14
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 100.0,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 10.0,
+                "coverage_pct": 90.0,
+                "answered_acc": 99.81785063752277
+              },
+              "ab20": {
+                "abstention_pct": 19.86338797814207,
+                "coverage_pct": 80.13661202185793,
+                "answered_acc": 99.79543129901126
+              },
+              "ab30": {
+                "abstention_pct": 29.78142076502732,
+                "coverage_pct": 70.21857923497268,
+                "answered_acc": 100.0
+              }
+            },
+            "cm": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                17,
+                0,
+                0,
+                0
+              ],
+              [
+                2,
+                0,
+                845,
+                16,
+                0
+              ],
+              [
+                0,
+                10,
+                12,
+                2741,
+                10
+              ],
+              [
+                0,
+                0,
+                3,
+                0,
+                4
+              ]
+            ]
+          }
+        },
+        "202": {
+          "status": "ok",
+          "seed": 202,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "d135950894298dddba385b2d42f61ffb1b959b9ebd7b4c5284dcf0dc5cca68ff",
+          "wall_s": 0.31,
+          "bench": {
+            "task": "sparse",
+            "seed": 202,
+            "threads": 8,
+            "n_train": 9980,
+            "n_val": 1000,
+            "n_test": 3660,
+            "K": 400,
+            "avg_lits": 55.5575,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69469,
+            "stripped_bits": 555752,
+            "total_train_s": 0.254,
+            "sec_per_ep": 0.0127,
+            "peak_rss_mb": 6.8828,
+            "val_1x": 81.7,
+            "test_1x": 98.388,
+            "inf_1x_s": 0.0006,
+            "inf_1x_ips": 6367432.1503,
+            "inf_1x_ms": 0.0002
+          },
+          "diag": {
+            "n_samples": 3660,
+            "total_clauses": 400,
+            "avg_lits_per_clause": 55.5575,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69469,
+            "stripped_bits": 555752,
+            "active_clauses_mean": 48.5675,
+            "active_clauses_pct": 12.1419,
+            "kleene_zero_pct": 99.8911,
+            "avg_active_features": 3.0
+          },
+          "val_1x": {
+            "top1": 81.69999999999999,
+            "top2": 86.7,
+            "top5": 100.0,
+            "macro_f1": 39.07336021324284,
+            "per_class_acc": [
+              2.63,
+              5.77,
+              86.28,
+              97.01,
+              4.08
+            ],
+            "per_class_min": 2.6315789473684212,
+            "per_class_max": 97.00787401574803,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.899999999999991,
+                "coverage_pct": 90.10000000000001,
+                "answered_acc": 87.34739178690344
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 89.25
+              },
+              "ab30": {
+                "abstention_pct": 29.700000000000003,
+                "coverage_pct": 70.3,
+                "answered_acc": 90.18492176386913
+              }
+            },
+            "cm": [
+              [
+                1,
+                2,
+                6,
+                27,
+                2
+              ],
+              [
+                0,
+                3,
+                15,
+                33,
+                1
+              ],
+              [
+                3,
+                2,
+                195,
+                25,
+                1
+              ],
+              [
+                3,
+                2,
+                13,
+                616,
+                1
+              ],
+              [
+                1,
+                1,
+                6,
+                39,
+                2
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 81.69999999999999,
+            "top2": 86.7,
+            "top5": 100.0,
+            "macro_f1": 39.07336021324284,
+            "per_class_acc": [
+              2.63,
+              5.77,
+              86.28,
+              97.01,
+              4.08
+            ],
+            "per_class_min": 2.6315789473684212,
+            "per_class_max": 97.00787401574803,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.899999999999991,
+                "coverage_pct": 90.10000000000001,
+                "answered_acc": 87.34739178690344
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 89.25
+              },
+              "ab30": {
+                "abstention_pct": 29.700000000000003,
+                "coverage_pct": 70.3,
+                "answered_acc": 90.18492176386913
+              }
+            },
+            "cm": [
+              [
+                1,
+                2,
+                6,
+                27,
+                2
+              ],
+              [
+                0,
+                3,
+                15,
+                33,
+                1
+              ],
+              [
+                3,
+                2,
+                195,
+                25,
+                1
+              ],
+              [
+                3,
+                2,
+                13,
+                616,
+                1
+              ],
+              [
+                1,
+                1,
+                6,
+                39,
+                2
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 98.3879781420765,
+            "top2": 99.56284153005464,
+            "top5": 100.0,
+            "macro_f1": 66.0085221156946,
+            "per_class_acc": [
+              0.0,
+              76.47,
+              96.18,
+              99.31,
+              57.14
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 99.31482149296791,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.89071038251366,
+                "coverage_pct": 90.10928961748634,
+                "answered_acc": 99.81807155852032
+              },
+              "ab20": {
+                "abstention_pct": 19.91803278688525,
+                "coverage_pct": 80.08196721311475,
+                "answered_acc": 100.0
+              },
+              "ab30": {
+                "abstention_pct": 29.2896174863388,
+                "coverage_pct": 70.7103825136612,
+                "answered_acc": 100.0
+              }
+            },
+            "cm": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                13,
+                0,
+                4,
+                0
+              ],
+              [
+                1,
+                0,
+                830,
+                32,
+                0
+              ],
+              [
+                4,
+                4,
+                8,
+                2754,
+                3
+              ],
+              [
+                0,
+                0,
+                3,
+                0,
+                4
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 98.3879781420765,
+            "top2": 99.56284153005464,
+            "top5": 100.0,
+            "macro_f1": 66.0085221156946,
+            "per_class_acc": [
+              0.0,
+              76.47,
+              96.18,
+              99.31,
+              57.14
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 99.31482149296791,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.89071038251366,
+                "coverage_pct": 90.10928961748634,
+                "answered_acc": 99.81807155852032
+              },
+              "ab20": {
+                "abstention_pct": 19.91803278688525,
+                "coverage_pct": 80.08196721311475,
+                "answered_acc": 100.0
+              },
+              "ab30": {
+                "abstention_pct": 29.2896174863388,
+                "coverage_pct": 70.7103825136612,
+                "answered_acc": 100.0
+              }
+            },
+            "cm": [
+              [
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                13,
+                0,
+                4,
+                0
+              ],
+              [
+                1,
+                0,
+                830,
+                32,
+                0
+              ],
+              [
+                4,
+                4,
+                8,
+                2754,
+                3
+              ],
+              [
+                0,
+                0,
+                3,
+                0,
+                4
+              ]
+            ]
+          }
+        }
+      }
+    },
+    "amazon_noisy": {
+      "display": "Amazon Sales (20% Train+Test Noise, FPTM Protocol)",
+      "task": "sparse",
+      "num_classes": 5,
+      "val_split": 1000,
+      "config": "--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4",
+      "runs": {
+        "42": {
+          "status": "ok",
+          "seed": 42,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "1b6217bc96f3b9ca5d14ee97f7d0d1ccc1bae129efee58dba953dce1c11fdabc",
+          "wall_s": 0.32,
+          "bench": {
+            "task": "sparse",
+            "seed": 42,
+            "threads": 8,
+            "n_train": 9980,
+            "n_val": 1000,
+            "n_test": 3660,
+            "K": 400,
+            "avg_lits": 55.43,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69316,
+            "stripped_bits": 554528,
+            "total_train_s": 0.2614,
+            "sec_per_ep": 0.0131,
+            "peak_rss_mb": 6.918,
+            "val_1x": 82.0,
+            "test_1x": 82.459,
+            "inf_1x_s": 0.0007,
+            "inf_1x_ips": 5411799.4973,
+            "inf_1x_ms": 0.0002
+          },
+          "diag": {
+            "n_samples": 3660,
+            "total_clauses": 400,
+            "avg_lits_per_clause": 55.43,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69316,
+            "stripped_bits": 554528,
+            "active_clauses_mean": 50.4027,
+            "active_clauses_pct": 12.6007,
+            "kleene_zero_pct": 99.8911,
+            "avg_active_features": 3.0
+          },
+          "val_1x": {
+            "top1": 82.0,
+            "top2": 87.5,
+            "top5": 100.0,
+            "macro_f1": 42.70959545745786,
+            "per_class_acc": [
+              4.88,
+              19.15,
+              79.72,
+              96.5,
+              5.26
+            ],
+            "per_class_min": 4.878048780487805,
+            "per_class_max": 96.49923896499239,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.799999999999997,
+                "coverage_pct": 90.2,
+                "answered_acc": 86.91796008869179
+              },
+              "ab20": {
+                "abstention_pct": 19.89999999999999,
+                "coverage_pct": 80.10000000000001,
+                "answered_acc": 90.2621722846442
+              },
+              "ab30": {
+                "abstention_pct": 29.700000000000003,
+                "coverage_pct": 70.3,
+                "answered_acc": 91.18065433854908
+              }
+            },
+            "cm": [
+              [
+                2,
+                3,
+                9,
+                27,
+                0
+              ],
+              [
+                0,
+                9,
+                12,
+                26,
+                0
+              ],
+              [
+                0,
+                3,
+                173,
+                40,
+                1
+              ],
+              [
+                2,
+                8,
+                9,
+                634,
+                4
+              ],
+              [
+                0,
+                2,
+                8,
+                26,
+                2
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 82.0,
+            "top2": 87.5,
+            "top5": 100.0,
+            "macro_f1": 42.70959545745786,
+            "per_class_acc": [
+              4.88,
+              19.15,
+              79.72,
+              96.5,
+              5.26
+            ],
+            "per_class_min": 4.878048780487805,
+            "per_class_max": 96.49923896499239,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.799999999999997,
+                "coverage_pct": 90.2,
+                "answered_acc": 86.91796008869179
+              },
+              "ab20": {
+                "abstention_pct": 19.89999999999999,
+                "coverage_pct": 80.10000000000001,
+                "answered_acc": 90.2621722846442
+              },
+              "ab30": {
+                "abstention_pct": 29.700000000000003,
+                "coverage_pct": 70.3,
+                "answered_acc": 91.18065433854908
+              }
+            },
+            "cm": [
+              [
+                2,
+                3,
+                9,
+                27,
+                0
+              ],
+              [
+                0,
+                9,
+                12,
+                26,
+                0
+              ],
+              [
+                0,
+                3,
+                173,
+                40,
+                1
+              ],
+              [
+                2,
+                8,
+                9,
+                634,
+                4
+              ],
+              [
+                0,
+                2,
+                8,
+                26,
+                2
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 82.45901639344262,
+            "top2": 87.56830601092896,
+            "top5": 100.0,
+            "macro_f1": 39.9912898460196,
+            "per_class_acc": [
+              1.47,
+              10.91,
+              82.0,
+              97.04,
+              4.83
+            ],
+            "per_class_min": 1.4705882352941178,
+            "per_class_max": 97.0389170896785,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.972677595628426,
+                "coverage_pct": 90.02732240437157,
+                "answered_acc": 87.86039453717754
+              },
+              "ab20": {
+                "abstention_pct": 19.972677595628426,
+                "coverage_pct": 80.02732240437157,
+                "answered_acc": 90.4404233526801
+              },
+              "ab30": {
+                "abstention_pct": 29.754098360655732,
+                "coverage_pct": 70.24590163934427,
+                "answered_acc": 92.02644885258654
+              }
+            },
+            "cm": [
+              [
+                2,
+                11,
+                27,
+                92,
+                4
+              ],
+              [
+                3,
+                18,
+                34,
+                105,
+                5
+              ],
+              [
+                2,
+                4,
+                697,
+                130,
+                17
+              ],
+              [
+                9,
+                17,
+                27,
+                2294,
+                17
+              ],
+              [
+                7,
+                9,
+                27,
+                95,
+                7
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 82.45901639344262,
+            "top2": 87.56830601092896,
+            "top5": 100.0,
+            "macro_f1": 39.9912898460196,
+            "per_class_acc": [
+              1.47,
+              10.91,
+              82.0,
+              97.04,
+              4.83
+            ],
+            "per_class_min": 1.4705882352941178,
+            "per_class_max": 97.0389170896785,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.972677595628426,
+                "coverage_pct": 90.02732240437157,
+                "answered_acc": 87.86039453717754
+              },
+              "ab20": {
+                "abstention_pct": 19.972677595628426,
+                "coverage_pct": 80.02732240437157,
+                "answered_acc": 90.4404233526801
+              },
+              "ab30": {
+                "abstention_pct": 29.754098360655732,
+                "coverage_pct": 70.24590163934427,
+                "answered_acc": 92.02644885258654
+              }
+            },
+            "cm": [
+              [
+                2,
+                11,
+                27,
+                92,
+                4
+              ],
+              [
+                3,
+                18,
+                34,
+                105,
+                5
+              ],
+              [
+                2,
+                4,
+                697,
+                130,
+                17
+              ],
+              [
+                9,
+                17,
+                27,
+                2294,
+                17
+              ],
+              [
+                7,
+                9,
+                27,
+                95,
+                7
+              ]
+            ]
+          }
+        },
+        "101": {
+          "status": "ok",
+          "seed": 101,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "e3ff5a94d589d1272204ae274b3c2adafdb17596db8884cb1935311fb40baabf",
+          "wall_s": 0.31,
+          "bench": {
+            "task": "sparse",
+            "seed": 101,
+            "threads": 8,
+            "n_train": 9980,
+            "n_val": 1000,
+            "n_test": 3660,
+            "K": 400,
+            "avg_lits": 56.3075,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 70369,
+            "stripped_bits": 562952,
+            "total_train_s": 0.2592,
+            "sec_per_ep": 0.013,
+            "peak_rss_mb": 6.9688,
+            "val_1x": 83.4,
+            "test_1x": 83.1421,
+            "inf_1x_s": 0.0004,
+            "inf_1x_ips": 9462254.395,
+            "inf_1x_ms": 0.0001
+          },
+          "diag": {
+            "n_samples": 3660,
+            "total_clauses": 400,
+            "avg_lits_per_clause": 56.3075,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 70369,
+            "stripped_bits": 562952,
+            "active_clauses_mean": 47.7525,
+            "active_clauses_pct": 11.9381,
+            "kleene_zero_pct": 99.8911,
+            "avg_active_features": 3.0
+          },
+          "val_1x": {
+            "top1": 83.39999999999999,
+            "top2": 88.2,
+            "top5": 100.0,
+            "macro_f1": 43.78954961671343,
+            "per_class_acc": [
+              4.88,
+              14.89,
+              84.33,
+              97.26,
+              7.89
+            ],
+            "per_class_min": 4.878048780487805,
+            "per_class_max": 97.26027397260275,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.700000000000003,
+                "coverage_pct": 90.3,
+                "answered_acc": 87.48615725359912
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 89.75
+              },
+              "ab30": {
+                "abstention_pct": 29.900000000000006,
+                "coverage_pct": 70.1,
+                "answered_acc": 90.87018544935806
+              }
+            },
+            "cm": [
+              [
+                2,
+                1,
+                7,
+                28,
+                3
+              ],
+              [
+                1,
+                7,
+                13,
+                25,
+                1
+              ],
+              [
+                0,
+                1,
+                183,
+                29,
+                4
+              ],
+              [
+                5,
+                0,
+                11,
+                639,
+                2
+              ],
+              [
+                2,
+                1,
+                6,
+                26,
+                3
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 83.39999999999999,
+            "top2": 88.2,
+            "top5": 100.0,
+            "macro_f1": 43.78954961671343,
+            "per_class_acc": [
+              4.88,
+              14.89,
+              84.33,
+              97.26,
+              7.89
+            ],
+            "per_class_min": 4.878048780487805,
+            "per_class_max": 97.26027397260275,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.700000000000003,
+                "coverage_pct": 90.3,
+                "answered_acc": 87.48615725359912
+              },
+              "ab20": {
+                "abstention_pct": 20.0,
+                "coverage_pct": 80.0,
+                "answered_acc": 89.75
+              },
+              "ab30": {
+                "abstention_pct": 29.900000000000006,
+                "coverage_pct": 70.1,
+                "answered_acc": 90.87018544935806
+              }
+            },
+            "cm": [
+              [
+                2,
+                1,
+                7,
+                28,
+                3
+              ],
+              [
+                1,
+                7,
+                13,
+                25,
+                1
+              ],
+              [
+                0,
+                1,
+                183,
+                29,
+                4
+              ],
+              [
+                5,
+                0,
+                11,
+                639,
+                2
+              ],
+              [
+                2,
+                1,
+                6,
+                26,
+                3
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 83.14207650273224,
+            "top2": 88.03278688524591,
+            "top5": 100.0,
+            "macro_f1": 41.73772406905955,
+            "per_class_acc": [
+              1.47,
+              11.52,
+              84.59,
+              96.91,
+              8.28
+            ],
+            "per_class_min": 1.4705882352941178,
+            "per_class_max": 96.91201353637902,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.89071038251366,
+                "coverage_pct": 90.10928961748634,
+                "answered_acc": 87.65918738629472
+              },
+              "ab20": {
+                "abstention_pct": 19.89071038251366,
+                "coverage_pct": 80.10928961748634,
+                "answered_acc": 90.27967257844475
+              },
+              "ab30": {
+                "abstention_pct": 29.48087431693989,
+                "coverage_pct": 70.51912568306011,
+                "answered_acc": 91.24370399070128
+              }
+            },
+            "cm": [
+              [
+                2,
+                2,
+                33,
+                91,
+                8
+              ],
+              [
+                1,
+                19,
+                39,
+                96,
+                10
+              ],
+              [
+                2,
+                4,
+                719,
+                119,
+                6
+              ],
+              [
+                9,
+                2,
+                47,
+                2291,
+                15
+              ],
+              [
+                9,
+                4,
+                26,
+                94,
+                12
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 83.14207650273224,
+            "top2": 88.03278688524591,
+            "top5": 100.0,
+            "macro_f1": 41.73772406905955,
+            "per_class_acc": [
+              1.47,
+              11.52,
+              84.59,
+              96.91,
+              8.28
+            ],
+            "per_class_min": 1.4705882352941178,
+            "per_class_max": 96.91201353637902,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.89071038251366,
+                "coverage_pct": 90.10928961748634,
+                "answered_acc": 87.65918738629472
+              },
+              "ab20": {
+                "abstention_pct": 19.89071038251366,
+                "coverage_pct": 80.10928961748634,
+                "answered_acc": 90.27967257844475
+              },
+              "ab30": {
+                "abstention_pct": 29.48087431693989,
+                "coverage_pct": 70.51912568306011,
+                "answered_acc": 91.24370399070128
+              }
+            },
+            "cm": [
+              [
+                2,
+                2,
+                33,
+                91,
+                8
+              ],
+              [
+                1,
+                19,
+                39,
+                96,
+                10
+              ],
+              [
+                2,
+                4,
+                719,
+                119,
+                6
+              ],
+              [
+                9,
+                2,
+                47,
+                2291,
+                15
+              ],
+              [
+                9,
+                4,
+                26,
+                94,
+                12
+              ]
+            ]
+          }
+        },
+        "202": {
+          "status": "ok",
+          "seed": 202,
+          "git_hash": "1a1a039",
+          "ckpt_sha256": "9053173b4bf07111244df235f105eb11bad72499d24bf5207c03e7ad47d6329d",
+          "wall_s": 0.31,
+          "bench": {
+            "task": "sparse",
+            "seed": 202,
+            "threads": 8,
+            "n_train": 9980,
+            "n_val": 1000,
+            "n_test": 3660,
+            "K": 400,
+            "avg_lits": 55.41,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69292,
+            "stripped_bits": 554336,
+            "total_train_s": 0.2583,
+            "sec_per_ep": 0.0129,
+            "peak_rss_mb": 6.918,
+            "val_1x": 82.1,
+            "test_1x": 83.4153,
+            "inf_1x_s": 0.0004,
+            "inf_1x_ips": 9331973.4829,
+            "inf_1x_ms": 0.0001
+          },
+          "diag": {
+            "n_samples": 3660,
+            "total_clauses": 400,
+            "avg_lits_per_clause": 55.41,
+            "train_ta_bytes": 1105600,
+            "stripped_bytes": 69292,
+            "stripped_bits": 554336,
+            "active_clauses_mean": 48.5049,
+            "active_clauses_pct": 12.1262,
+            "kleene_zero_pct": 99.8911,
+            "avg_active_features": 3.0
+          },
+          "val_1x": {
+            "top1": 82.1,
+            "top2": 88.8,
+            "top5": 100.0,
+            "macro_f1": 41.86612615489687,
+            "per_class_acc": [
+              0.0,
+              14.89,
+              79.72,
+              96.96,
+              10.53
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 96.9558599695586,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.899999999999991,
+                "coverage_pct": 90.10000000000001,
+                "answered_acc": 86.45948945615982
+              },
+              "ab20": {
+                "abstention_pct": 19.799999999999997,
+                "coverage_pct": 80.2,
+                "answered_acc": 88.65336658354114
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 90.71428571428571
+              }
+            },
+            "cm": [
+              [
+                0,
+                4,
+                4,
+                32,
+                1
+              ],
+              [
+                1,
+                7,
+                13,
+                25,
+                1
+              ],
+              [
+                0,
+                3,
+                173,
+                40,
+                1
+              ],
+              [
+                2,
+                5,
+                10,
+                637,
+                3
+              ],
+              [
+                2,
+                1,
+                6,
+                25,
+                4
+              ]
+            ]
+          },
+          "val_tta": {
+            "top1": 82.1,
+            "top2": 88.8,
+            "top5": 100.0,
+            "macro_f1": 41.86612615489687,
+            "per_class_acc": [
+              0.0,
+              14.89,
+              79.72,
+              96.96,
+              10.53
+            ],
+            "per_class_min": 0.0,
+            "per_class_max": 96.9558599695586,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.899999999999991,
+                "coverage_pct": 90.10000000000001,
+                "answered_acc": 86.45948945615982
+              },
+              "ab20": {
+                "abstention_pct": 19.799999999999997,
+                "coverage_pct": 80.2,
+                "answered_acc": 88.65336658354114
+              },
+              "ab30": {
+                "abstention_pct": 30.0,
+                "coverage_pct": 70.0,
+                "answered_acc": 90.71428571428571
+              }
+            },
+            "cm": [
+              [
+                0,
+                4,
+                4,
+                32,
+                1
+              ],
+              [
+                1,
+                7,
+                13,
+                25,
+                1
+              ],
+              [
+                0,
+                3,
+                173,
+                40,
+                1
+              ],
+              [
+                2,
+                5,
+                10,
+                637,
+                3
+              ],
+              [
+                2,
+                1,
+                6,
+                25,
+                4
+              ]
+            ]
+          },
+          "test_1x": {
+            "top1": 83.4153005464481,
+            "top2": 87.92349726775956,
+            "top5": 100.0,
+            "macro_f1": 42.244488578847275,
+            "per_class_acc": [
+              4.41,
+              10.3,
+              83.41,
+              97.72,
+              7.59
+            ],
+            "per_class_min": 4.411764705882353,
+            "per_class_max": 97.71573604060913,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.945355191256837,
+                "coverage_pct": 90.05464480874316,
+                "answered_acc": 87.34830097087378
+              },
+              "ab20": {
+                "abstention_pct": 19.644808743169392,
+                "coverage_pct": 80.35519125683061,
+                "answered_acc": 89.96939816388984
+              },
+              "ab30": {
+                "abstention_pct": 29.67213114754098,
+                "coverage_pct": 70.32786885245902,
+                "answered_acc": 91.53069153069153
+              }
+            },
+            "cm": [
+              [
+                6,
+                6,
+                29,
+                87,
+                8
+              ],
+              [
+                6,
+                17,
+                32,
+                107,
+                3
+              ],
+              [
+                3,
+                5,
+                709,
+                128,
+                5
+              ],
+              [
+                9,
+                11,
+                25,
+                2310,
+                9
+              ],
+              [
+                1,
+                12,
+                18,
+                103,
+                11
+              ]
+            ]
+          },
+          "test_tta": {
+            "top1": 83.4153005464481,
+            "top2": 87.92349726775956,
+            "top5": 100.0,
+            "macro_f1": 42.244488578847275,
+            "per_class_acc": [
+              4.41,
+              10.3,
+              83.41,
+              97.72,
+              7.59
+            ],
+            "per_class_min": 4.411764705882353,
+            "per_class_max": 97.71573604060913,
+            "abstention": {
+              "ab10": {
+                "abstention_pct": 9.945355191256837,
+                "coverage_pct": 90.05464480874316,
+                "answered_acc": 87.34830097087378
+              },
+              "ab20": {
+                "abstention_pct": 19.644808743169392,
+                "coverage_pct": 80.35519125683061,
+                "answered_acc": 89.96939816388984
+              },
+              "ab30": {
+                "abstention_pct": 29.67213114754098,
+                "coverage_pct": 70.32786885245902,
+                "answered_acc": 91.53069153069153
+              }
+            },
+            "cm": [
+              [
+                6,
+                6,
+                29,
+                87,
+                8
+              ],
+              [
+                6,
+                17,
+                32,
+                107,
+                3
+              ],
+              [
+                3,
+                5,
+                709,
+                128,
+                5
+              ],
+              [
+                9,
+                11,
+                25,
+                2310,
+                9
+              ],
+              [
+                1,
+                12,
+                18,
+                103,
+                11
               ]
             ]
           }
