@@ -438,4 +438,284 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
     }
 }
 
+// Universal Pure-Integer Vision Front-End View 1 (Orthogonal Shift-Invariant Complement to View 0!):
+//   - Color RGB (64ch):
+//       Half 0 [Ch  0..31]: 6x6 Coarse Luminance HOG (8ch) + 4x4 Chromatic-Opponent HOG on RG/BY gradients (8ch)
+//                           + 6x6 Signed 0-360° HOG (8ch) + Multi-Scale Adaptive Local Thresholding (8ch)!
+//       Half 1 [Ch 32..63]: 4x4 & 8x8 8-Sector Saturation-Gated Kleene Hue Wheel (16ch)
+//                           + Per-Image Adaptive RGB Quantiles Q25/Q50/Q75 (9ch) + Chromatic DoG & Sat Quantiles (7ch)!
+//   - Grayscale (48ch):
+//       Half 0 [Ch  0..23]: 3x3 Fine Unsigned HOG (8ch) + 6x6 Mid Unsigned HOG (8ch) + Multi-Scale Adaptive Thresh (8ch)!
+//       Half 1 [Ch 24..47]: 8-Level Fine Thermometer + Foreground Quintiles + Morphology + Steerable Bars!
+//   100% pure integer, ZERO divisions in pixel loop, identical API (48ch Grayscale / 64ch RGB)!
+inline void encode_vision_view1(const Image& img, TernaryMap& out, VisionScratch& sc) {
+    const int H = img.H, W = img.W, N = H * W;
+    const bool is_rgb = (img.C >= 3);
+    const int C_out = universal_vision_channels(img.C);
+    out.resize(H, W, C_out);
+
+    auto iabs = [](int v) { return v < 0 ? -v : v; };
+
+    sc.Y.resize(N);
+    if (is_rgb) {
+        sc.R.resize(N); sc.G.resize(N); sc.B.resize(N);
+        sc.RG.resize(N); sc.BY.resize(N); sc.GM.resize(N); sc.SAT.resize(N);
+    }
+
+    int hist_Y[64] = {0}, hist_R[64] = {0}, hist_G[64] = {0}, hist_B[64] = {0}, hist_S[64] = {0};
+    int fg_cnt = 0;
+    for (int i = 0; i < N; ++i) {
+        if (is_rgb) {
+            int r = img.px[i], g = img.px[N + i], b = img.px[2 * N + i];
+            int y = (r + 2 * g + b) >> 2;
+            int sat = std::max({r, g, b}) - std::min({r, g, b});
+            sc.R[i] = r; sc.G[i] = g; sc.B[i] = b; sc.Y[i] = y;
+            sc.RG[i] = r - g;
+            sc.BY[i] = 2 * b - r - g;
+            sc.GM[i] = 2 * g - r - b;
+            sc.SAT[i] = sat;
+            ++hist_R[r >> 2]; ++hist_G[g >> 2]; ++hist_B[b >> 2]; ++hist_S[sat >> 2];
+        } else {
+            int y = img.px[i];
+            sc.Y[i] = y;
+            if (y > 8) { ++hist_Y[y >> 2]; ++fg_cnt; }
+        }
+    }
+
+    auto hist_quant = [](const int hist[64], int total, int num, int den, int fallback) {
+        if (total < 16) return fallback;
+        int target = (total * num) / den, acc = 0;
+        for (int b = 0; b < 64; ++b) {
+            acc += hist[b];
+            if (acc >= target) return b * 4 + 2;
+        }
+        return 250;
+    };
+
+    int r25 = hist_quant(hist_R, N, 1, 4, 64),  r50 = hist_quant(hist_R, N, 1, 2, 128), r75 = hist_quant(hist_R, N, 3, 4, 192);
+    int g25 = hist_quant(hist_G, N, 1, 4, 64),  g50 = hist_quant(hist_G, N, 1, 2, 128), g75 = hist_quant(hist_G, N, 3, 4, 192);
+    int b25 = hist_quant(hist_B, N, 1, 4, 64),  b50 = hist_quant(hist_B, N, 1, 2, 128), b75 = hist_quant(hist_B, N, 3, 4, 192);
+    int s25 = hist_quant(hist_S, N, 1, 4, 32),  s75 = hist_quant(hist_S, N, 3, 4, 96);
+    int fq20 = hist_quant(hist_Y, fg_cnt, 1, 5, 52),  fq40 = hist_quant(hist_Y, fg_cnt, 2, 5, 104);
+    int fq60 = hist_quant(hist_Y, fg_cnt, 3, 5, 156), fq80 = hist_quant(hist_Y, fg_cnt, 4, 5, 208);
+
+    // Step 1: Soft 8-bin HOG voting (Luminance Y + Chromatic-Opponent gradients for RGB!)
+    for (int b = 0; b < 8; ++b) {
+        sc.E_u[b].assign(N, 0); // Luminance unsigned HOG (pooled at 6x6 for RGB, 3x3 & 6x6 for Gray)
+        sc.E_s[b].assign(N, 0); // RGB: Chromatic-Opponent unsigned HOG; Gray: Signed 0-360° HOG
+    }
+    for (int y = 0; y < H; ++y) {
+        int ym = clamp_i(y - 1, 0, H - 1), yp = clamp_i(y + 1, 0, H - 1);
+        for (int x = 0; x < W; ++x) {
+            int xm = clamp_i(x - 1, 0, W - 1), xp = clamp_i(x + 1, 0, W - 1);
+            int idx = y * W + x;
+            // Pure luminance gradient (distinct from View 0's max-RGB!)
+            int gx = sc.Y[y * W + xp] - sc.Y[y * W + xm];
+            int gy = sc.Y[yp * W + x] - sc.Y[ym * W + x];
+            int mag = iabs(gx) + iabs(gy);
+            if (mag >= 6) {
+                int bu = quantize_orient8_unsigned(gx, gy);
+                sc.E_u[bu][idx] += 3 * mag;
+                sc.E_u[(bu + 1) & 7][idx] += mag;
+                sc.E_u[(bu + 7) & 7][idx] += mag;
+                if (!is_rgb) {
+                    int bs = quantize_orient8_signed(gx, gy);
+                    sc.E_s[bs][idx] += 3 * mag;
+                    sc.E_s[(bs + 1) & 7][idx] += mag;
+                    sc.E_s[(bs + 7) & 7][idx] += mag;
+                }
+            }
+            if (is_rgb) {
+                // Chromatic-Opponent Gradient (pure color-boundary orientation, completely orthogonal to luminance!)
+                int gx1 = sc.RG[y * W + xp] - sc.RG[y * W + xm], gy1 = sc.RG[yp * W + x] - sc.RG[ym * W + x];
+                int m1 = iabs(gx1) + iabs(gy1);
+                int gx2 = (sc.BY[y * W + xp] - sc.BY[y * W + xm]) >> 1, gy2 = (sc.BY[yp * W + x] - sc.BY[ym * W + x]) >> 1;
+                int m2 = iabs(gx2) + iabs(gy2);
+                int cgx = (m2 > m1) ? gx2 : gx1;
+                int cgy = (m2 > m1) ? gy2 : gy1;
+                int cmag = (m2 > m1) ? m2 : m1;
+                if (cmag >= 6) {
+                    int bc = quantize_orient8_unsigned(cgx, cgy);
+                    sc.E_s[bc][idx] += 3 * cmag;
+                    sc.E_s[(bc + 1) & 7][idx] += cmag;
+                    sc.E_s[(bc + 7) & 7][idx] += cmag;
+                }
+            }
+        }
+    }
+
+    for (int b = 0; b < 8; ++b) {
+        sc.II_u[b].build(sc.E_u[b].data(), H, W);
+        sc.II_s[b].build(sc.E_s[b].data(), H, W);
+    }
+    sc.ii_Y.build(sc.Y.data(), H, W);
+    if (is_rgb) {
+        sc.ii_RG.build(sc.RG.data(), H, W);
+        sc.ii_BY.build(sc.BY.data(), H, W);
+        sc.ii_GM.build(sc.GM.data(), H, W);
+        sc.ii_SAT.build(sc.SAT.data(), H, W);
+    }
+
+    auto emit_hue8 = [](int8_t* dst8, int s_rg, int s_by, int s_sat, int area, int sat_th) {
+        if (s_sat < sat_th * area) {
+            for (int b = 0; b < 8; ++b) dst8[b] = 0;
+            return;
+        }
+        int sec = quantize_orient8_signed(s_rg * 2, s_by);
+        int opp = (sec + 4) & 7;
+        for (int b = 0; b < 8; ++b) {
+            if (b == sec || b == ((sec + 1) & 7) || b == ((sec + 7) & 7)) dst8[b] = 1;
+            else if (b == opp || b == ((opp + 1) & 7) || b == ((opp + 7) & 7)) dst8[b] = -1;
+            else dst8[b] = 0;
+        }
+    };
+
+    for (int y = 0; y < H; ++y) {
+        int ym1 = clamp_i(y - 1, 0, H - 1), yp1 = clamp_i(y + 1, 0, H - 1);
+        for (int x = 0; x < W; ++x) {
+            int xm1 = clamp_i(x - 1, 0, W - 1), xp1 = clamp_i(x + 1, 0, W - 1);
+            int idx = y * W + x;
+            int8_t* dst = out.pixel_ptr(y, x);
+
+            int yc = sc.Y[idx];
+            int y_tl = sc.Y[ym1 * W + xm1], y_tc = sc.Y[ym1 * W + x], y_tr = sc.Y[ym1 * W + xp1];
+            int y_ml = sc.Y[y   * W + xm1],                           y_mr = sc.Y[y   * W + xp1];
+            int y_bl = sc.Y[yp1 * W + xm1], y_bc = sc.Y[yp1 * W + x], y_br = sc.Y[yp1 * W + xp1];
+
+            int a3 = 1, a5 = 1, a9 = 1, a15 = 1;
+            int s3_y  = sc.ii_Y.box_sum(y - 1, x - 1, y + 1, x + 1, a3);
+            int s5_y  = sc.ii_Y.box_sum(y - 2, x - 2, y + 2, x + 2, a5);
+            int s9_y  = sc.ii_Y.box_sum(y - 4, x - 4, y + 4, x + 4, a9);
+            int s15_y = sc.ii_Y.box_sum(y - 7, x - 7, y + 7, x + 7, a15);
+
+            int mn3 = std::min({yc, y_tl, y_tc, y_tr, y_ml, y_mr, y_bl, y_bc, y_br});
+            int mx3 = std::max({yc, y_tl, y_tc, y_tr, y_ml, y_mr, y_bl, y_bc, y_br});
+
+            if (!is_rgb) {
+                // GRAYSCALE HALF 0 [Ch 0..23]: 3x3 Fine HOG + 6x6 Mid HOG + Multi-Scale Adaptive Thresholding!
+                int c3[8], c6[8], t3 = 0, t6 = 0, ac3 = 9, ac6 = 36;
+                for (int b = 0; b < 8; ++b) {
+                    c3[b] = sc.II_u[b].box_sum(y - 1, x - 1, y + 1, x + 1, ac3);
+                    c6[b] = sc.II_u[b].box_sum(y - 3, x - 3, y + 2, x + 2, ac6);
+                    t3 += c3[b]; t6 += c6[b];
+                }
+                if (t3 * 9 < 260 * ac3) { for (int b = 0; b < 8; ++b) dst[b] = 0; }
+                else {
+                    int hi = t3 * 2;
+                    for (int b = 0; b < 8; ++b) dst[b] = (c3[b] * 10 > hi) ? 1 : ((c3[b] * 16 < t3) ? -1 : 0);
+                }
+                if (t6 * 36 < 900 * ac6) { for (int b = 0; b < 8; ++b) dst[8 + b] = 0; }
+                else {
+                    int hi = t6 * 2;
+                    for (int b = 0; b < 8; ++b) dst[8 + b] = (c6[b] * 10 > hi) ? 1 : ((c6[b] * 16 < t6) ? -1 : 0);
+                }
+                dst[16] = ternarize(yc * a3  - s3_y,   5 * a3);
+                dst[17] = ternarize(yc * a5  - s5_y,   8 * a5);
+                dst[18] = ternarize(yc * a9  - s9_y,  12 * a9);
+                dst[19] = ternarize(yc * a15 - s15_y, 16 * a15);
+                dst[20] = ternarize(2 * yc - (y_ml + y_mr), 14);
+                dst[21] = ternarize(2 * yc - (y_tc + y_bc), 14);
+                dst[22] = ternarize(2 * yc - (y_tr + y_bl), 14);
+                dst[23] = ternarize(2 * yc - (y_tl + y_br), 14);
+
+                // GRAYSCALE HALF 1 [Ch 24..47]: 8-Level Fine Thermometer + Quintiles + Morphology + Box Density
+                dst[24] = ternarize(yc -  16, 10); dst[25] = ternarize(yc -  44, 12);
+                dst[26] = ternarize(yc -  76, 12); dst[27] = ternarize(yc - 108, 12);
+                dst[28] = ternarize(yc - 140, 12); dst[29] = ternarize(yc - 172, 12);
+                dst[30] = ternarize(yc - 204, 12); dst[31] = ternarize(yc - 232, 10);
+                dst[32] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fq20, 10);
+                dst[33] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fq40, 10);
+                dst[34] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fq60, 10);
+                dst[35] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fq80, 10);
+                dst[36] = ternarize(mx3 - 64, 24);
+                dst[37] = ternarize(mx3 - 160, 24);
+                dst[38] = ternarize(mn3 - 32, 16);
+                dst[39] = ternarize(mn3 - 112, 24);
+                dst[40] = ternarize((mx3 - mn3) - 48, 20);
+                dst[41] = ternarize((mx3 - mn3) - 120, 28);
+                dst[42] = ternarize(s3_y  - 48 * a3,  18 * a3);
+                dst[43] = ternarize(s3_y  - 140 * a3, 22 * a3);
+                dst[44] = ternarize(s5_y  - 64 * a5,  20 * a5);
+                dst[45] = ternarize(s9_y  - 64 * a9,  20 * a9);
+                dst[46] = ternarize(s15_y - 64 * a15, 20 * a15);
+                dst[47] = ternarize((mx3 - yc) - (yc - mn3), 14);
+            } else {
+                // COLOR RGB HALF 0 [Ch 0..31]: 3x3 Fine Y-HOG + 6x6 Mid Y-HOG + 4x4 Chromatic-Opponent HOG + Adaptive Thresh!
+                int c3[8], c6[8], cc4[8], t3 = 0, t6 = 0, tc4 = 0, ac3 = 9, ac6 = 36, ac4 = 16;
+                for (int b = 0; b < 8; ++b) {
+                    c3[b]  = sc.II_u[b].box_sum(y - 1, x - 1, y + 1, x + 1, ac3);
+                    c6[b]  = sc.II_u[b].box_sum(y - 3, x - 3, y + 2, x + 2, ac6);
+                    cc4[b] = sc.II_s[b].box_sum(y - 2, x - 2, y + 1, x + 1, ac4);
+                    t3 += c3[b]; t6 += c6[b]; tc4 += cc4[b];
+                }
+                // Ch 0..7: 3x3 Fine Luminance HOG (sharper than View 0's 4x4!)
+                if (t3 * 9 < 240 * ac3) { for (int b = 0; b < 8; ++b) dst[b] = 0; }
+                else {
+                    int hi = t3 * 2;
+                    for (int b = 0; b < 8; ++b) dst[b] = (c3[b] * 10 > hi) ? 1 : ((c3[b] * 16 < t3) ? -1 : 0);
+                }
+                // Ch 8..15: 6x6 Mid Luminance HOG (fills the scale gap between 4x4 and 8x8!)
+                if (t6 * 36 < 950 * ac6) { for (int b = 0; b < 8; ++b) dst[8 + b] = 0; }
+                else {
+                    int hi = t6 * 2;
+                    for (int b = 0; b < 8; ++b) dst[8 + b] = (c6[b] * 10 > hi) ? 1 : ((c6[b] * 16 < t6) ? -1 : 0);
+                }
+                // Ch 16..23: 4x4 Chromatic-Opponent HOG (color-boundary orientation, orthogonal to luminance!)
+                if (tc4 * 16 < 320 * ac4) { for (int b = 0; b < 8; ++b) dst[16 + b] = 0; }
+                else {
+                    int hi = tc4 * 2;
+                    for (int b = 0; b < 8; ++b) dst[16 + b] = (cc4[b] * 10 > hi) ? 1 : ((cc4[b] * 16 < tc4) ? -1 : 0);
+                }
+                // Ch 24..31: Multi-Scale Adaptive Thresholding + 3x3 Steerable Bars
+                dst[24] = ternarize(yc * a3  - s3_y,   5 * a3);
+                dst[25] = ternarize(yc * a5  - s5_y,   8 * a5);
+                dst[26] = ternarize(yc * a9  - s9_y,  12 * a9);
+                dst[27] = ternarize(yc * a15 - s15_y, 16 * a15);
+                dst[28] = ternarize(2 * yc - (y_ml + y_mr), 12);
+                dst[29] = ternarize(2 * yc - (y_tc + y_bc), 12);
+                dst[30] = ternarize((mx3 - mn3) - 42, 18);
+                dst[31] = ternarize(s3_y * a9 - s9_y * a3, 6 * a3 * a9);
+
+                // COLOR RGB HALF 1 [Ch 32..63]: 8-Sector Kleene Hue Wheel (4x4 & 8x8) + Adaptive RGB Quantiles + Chroma DoG
+                int a4 = 1, a8 = 1;
+                int s4_rg = sc.ii_RG.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                int s4_by = sc.ii_BY.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                int s4_s  = sc.ii_SAT.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                emit_hue8(dst + 32, s4_rg, s4_by, s4_s, a4, 22);
+
+                int s8_rg = sc.ii_RG.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                int s8_by = sc.ii_BY.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                int s8_s  = sc.ii_SAT.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                emit_hue8(dst + 40, s8_rg, s8_by, s8_s, a8, 18);
+
+                int r = sc.R[idx], g = sc.G[idx], b = sc.B[idx];
+                dst[48] = ternarize(r - r25, 14); dst[49] = ternarize(r - r50, 14); dst[50] = ternarize(r - r75, 14);
+                dst[51] = ternarize(g - g25, 14); dst[52] = ternarize(g - g50, 14); dst[53] = ternarize(g - g75, 14);
+                dst[54] = ternarize(b - b25, 14); dst[55] = ternarize(b - b50, 14); dst[56] = ternarize(b - b75, 14);
+
+                int s3_rg = sc.ii_RG.box_sum(y - 1, x - 1, y + 1, x + 1, a3);
+                int s3_by = sc.ii_BY.box_sum(y - 1, x - 1, y + 1, x + 1, a3);
+                int s3_gm = sc.ii_GM.box_sum(y - 1, x - 1, y + 1, x + 1, a3);
+                int s3_s  = sc.ii_SAT.box_sum(y - 1, x - 1, y + 1, x + 1, a3);
+                int s9_rg = sc.ii_RG.box_sum(y - 4, x - 4, y + 4, x + 4, a9);
+                int s9_by = sc.ii_BY.box_sum(y - 4, x - 4, y + 4, x + 4, a9);
+                int s9_gm = sc.ii_GM.box_sum(y - 4, x - 4, y + 4, x + 4, a9);
+                int s9_s  = sc.ii_SAT.box_sum(y - 4, x - 4, y + 4, x + 4, a9);
+                dst[57] = ternarize(s3_rg * a9 - s9_rg * a3,  8 * a3 * a9);
+                dst[58] = ternarize(s3_by * a9 - s9_by * a3, 14 * a3 * a9);
+                dst[59] = ternarize(s3_gm * a9 - s9_gm * a3, 12 * a3 * a9);
+                dst[60] = ternarize(s3_s  * a9 - s9_s  * a3, 10 * a3 * a9);
+                dst[61] = ternarize(sc.SAT[idx] - s25, 12);
+                dst[62] = ternarize(sc.SAT[idx] - s75, 14);
+                dst[63] = ternarize(s4_s * a9 - s9_s * a4, 10 * a4 * a9);
+            }
+        }
+    }
+}
+
+inline void encode_vision_dispatch(const Image& img, TernaryMap& out, VisionScratch& sc, int view_mode) {
+    if (view_mode == 1) encode_vision_view1(img, out, sc);
+    else encode_vision_universal(img, out, sc);
+}
+
 } // namespace utm

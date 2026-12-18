@@ -35,6 +35,8 @@ struct VisionConfig {
     int neg_hard_pct = 75;
     int cutout_size = 6;
     bool use_subspace_routing = true;
+    int view_mode = 0; // 0 = Multi-Scale HOG + Color Opponents; 1 = Steerable Bars + Adaptive Thresh + Hue Wheel
+    bool dense_k5 = false; // If true, coarse & wide use dense 5x5 patches (zero extra stripped bytes!)
     uint64_t seed = 42;
 };
 
@@ -97,18 +99,22 @@ struct UnifiedVisionTM {
                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
         }
         if (has_coarse) {
-            // 3x3 dilated-2 on H/2 x W/2 (= 10x10 full-image field WITHOUT double-pooling blur!)
-            coarse_head.init(cfg.num_classes, cfg.coarse_clauses, h2, w2, l0_C, 3, 1, rng,
+            // 5x5 dense (when dense_k5=true) or 3x3 dilated-2 on H/2 x W/2 (= 10x10 full-image field)
+            int ck = cfg.dense_k5 ? 5 : 3;
+            int cd = cfg.dense_k5 ? 1 : 2;
+            coarse_head.init(cfg.num_classes, cfg.coarse_clauses, h2, w2, l0_C, ck, 1, rng,
                              cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
+                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, cd);
         }
         if (has_wide) {
-            // 3x3 dilated-2 on H/4 x W/4 (= 20x20 whole-object geometry at 3x3 RAM!)
-            wide_head.init(cfg.num_classes, cfg.wide_clauses, h4, w4, l0_C, 3, 1, rng,
+            // 5x5 dense (when dense_k5=true) or 3x3 dilated-2 on H/4 x W/4 (= 20x20 whole-object geometry)
+            int wk = cfg.dense_k5 ? 5 : 3;
+            int wd = cfg.dense_k5 ? 1 : 2;
+            wide_head.init(cfg.num_classes, cfg.wide_clauses, h4, w4, l0_C, wk, 1, rng,
                            cfg.T_margin, 128, cfg.spec_den, std::min(48, cfg.max_inc + 4), 2, 5,
                            cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
+                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, wd);
         }
         if (has_pyr) {
             // Whole-Image Holistic Grid Head (1-bin T scaled to T_margin/3 so it trains with full signal!)
@@ -213,14 +219,14 @@ struct UnifiedVisionTM {
     int forward(const Image& img, Workspace& ws, uint64_t sample_seed = 0,
                 bool use_swa = false, int cutout_box = 0, uint64_t cutout_seed = 0) const {
         if (extra_down) {
-            encode_vision_universal(img, ws.m0, ws.vsc);
+            encode_vision_dispatch(img, ws.m0, ws.vsc, cfg.view_mode);
             if (cutout_box > 0 && cutout_seed != 0) {
                 FastRNG crng(cutout_seed);
                 if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m0, crng, cutout_box);
             }
             ternary_pool_2x2(ws.m0, ws.m1, 1);
         } else {
-            encode_vision_universal(img, ws.m1, ws.vsc);
+            encode_vision_dispatch(img, ws.m1, ws.vsc, cfg.view_mode);
             if (cutout_box > 0 && cutout_seed != 0) {
                 FastRNG crng(cutout_seed);
                 if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m1, crng, cutout_box);
@@ -275,23 +281,23 @@ struct UnifiedVisionTM {
             Image fl = flip_horizontal(img);
             add_v(fl, base_w);
             if (tta_views >= 6) {
-                // +/-1px shifts sample the complementary stride-2 phases (Nyquist-complete for s=2 heads!)
-                add_v(shift_image(img, -1, 0), 1);
-                add_v(shift_image(img, +1, 0), 1);
-                add_v(shift_image(fl, -1, 0), 1);
-                add_v(shift_image(fl, +1, 0), 1);
+                add_v(shift_image(img, -2, 0), 1);
+                add_v(shift_image(img, +2, 0), 1);
+                add_v(shift_image(fl, -2, 0), 1);
+                add_v(shift_image(fl, +2, 0), 1);
             }
             if (tta_views >= 10) {
-                add_v(shift_image(img, 0, -1), 1);
-                add_v(shift_image(img, 0, +1), 1);
-                add_v(shift_image(fl, 0, -1), 1);
-                add_v(shift_image(fl, 0, +1), 1);
+                add_v(shift_image(img, 0, -2), 1);
+                add_v(shift_image(img, 0, +2), 1);
+                add_v(shift_image(fl, 0, -2), 1);
+                add_v(shift_image(fl, 0, +2), 1);
             }
             if (tta_views >= 14) {
+                // Mix +/-1px Nyquist phase shifts + scale + +/-5 deg rotations!
                 add_v(shift_image(img, +1, +1), 1);
                 add_v(shift_image(fl,  +1, +1), 1);
-                add_v(affine_image_int(img, 0, 1080, 0, 0, 0, zero_border), 1);
-                add_v(affine_image_int(fl,  0, 1080, 0, 0, 0, zero_border), 1);
+                add_v(affine_image_int(img, -5, 1060, 0, 0, 0, zero_border), 1);
+                add_v(affine_image_int(img, +5, 1060, 0, 0, 0, zero_border), 1);
             }
         } else if (tta_views >= 5) {
             // Non-flip TTA for digits/kanji (pure shifts + slight +/-5 deg rotations!)

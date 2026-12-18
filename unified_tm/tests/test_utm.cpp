@@ -58,10 +58,16 @@ static void test_vision_gray_and_rgb_and_affine() {
     encode_vision_universal(rgb, m_c, sc);
     assert(m_c.H == 32 && m_c.W == 32 && m_c.C == 64);
 
-    // Verify 100-class UnifiedVisionTM builds and runs cleanly!
+    // Verify View 1 (Steerable Bars + Adaptive Thresh + Hue Wheel) on both Grayscale and RGB!
+    encode_vision_view1(g, m_g, sc);
+    assert(m_g.H == 28 && m_g.W == 28 && m_g.C == 48);
+    encode_vision_view1(rgb, m_c, sc);
+    assert(m_c.H == 32 && m_c.W == 32 && m_c.C == 64);
+
+    // Verify 100-class UnifiedVisionTM (with dense 5x5 coarse/wide!) builds and runs cleanly!
     VisionConfig vc;
-    vc.H = 32; vc.W = 32; vc.C = 3; vc.num_classes = 100;
-    vc.hires_clauses = 200; vc.mid_clauses = 200; vc.coarse_clauses = 200;
+    vc.H = 32; vc.W = 32; vc.C = 3; vc.num_classes = 100; vc.view_mode = 1; vc.dense_k5 = true;
+    vc.hires_clauses = 200; vc.hires2_clauses = 200; vc.mid_clauses = 200; vc.coarse_clauses = 200;
     vc.wide_clauses = 200; vc.pyr_clauses = 200;
     UnifiedVisionTM vm;
     vm.init(vc);
@@ -94,7 +100,7 @@ static void test_vision_gray_and_rgb_and_affine() {
     std::cout << "[PASS] test_vision_gray_and_rgb_and_affine (incl. 100-cls & 200-cls 64x64)\n";
 }
 
-static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int stride, int dil, uint64_t seed) {
+static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int k_patch, int stride, int dil, uint64_t seed) {
     FastRNG rng(seed);
     TernaryMap m;
     m.resize(H, W, C);
@@ -102,17 +108,15 @@ static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int stride, int 
         m.data[i] = static_cast<int8_t>(static_cast<int>(rng.bounded(3)) - 1);
     }
     ConvPatchHeadTM head;
-    head.init(10, 64, H, W, C, 3, stride, rng, 2000, 128, 64, 40, 1, 2, 4, 6, 8, 0, 0, 75, true, dil);
+    head.init(10, 64, H, W, C, k_patch, stride, rng, 2000, 128, 64, 40, 1, 2, 4, 6, 8, 0, 0, 75, true, dil);
     for (int k = 0; k < 64; ++k) {
         int nlit = (k == 0) ? 0 : (1 + static_cast<int>(rng.bounded(40)));
-        int off = head.bank.sub_off[k];
         int len = head.bank.sub_len[k];
         for (int i = 0; i < nlit; ++i) {
             int j = static_cast<int>(rng.bounded(static_cast<uint32_t>(len)));
             int8_t s = (rng.next_u32() & 1U) ? int8_t{20} : int8_t{-20};
             head.bank.set_state_local(k, j, s);
         }
-        (void)off;
     }
 
     ChannelPlane plane;
@@ -132,7 +136,7 @@ static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int stride, int 
         for (int oy = 0; oy < head.oH; ++oy) {
             for (int ox = 0; ox < head.oW; ++ox) {
                 int g = (stride == 1) ? (oy * head.sW + (head.sx + ox)) : (oy * head.sW + ox);
-                extract_halfmajor_patch_i8(m, 3, dil, head.sy + oy * stride, head.sx + ox * stride,
+                extract_halfmajor_patch_i8(m, k_patch, dil, head.sy + oy * stride, head.sx + ox * stride,
                                            oy, ox, head.oH, head.oW, patch.data());
                 uint8_t gr = head.bank.eval_clause_vec_graded(k, patch.data(), 4);
                 if (gr > 0) {
@@ -152,14 +156,15 @@ static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int stride, int 
 }
 
 static void test_avx2_early_exit_bit_exact() {
-    test_avx2_plane_bit_exact_geom(32, 32, 64, 2, 1, 2025);
-    test_avx2_plane_bit_exact_geom(32, 32, 64, 2, 2, 2030);
-    test_avx2_plane_bit_exact_geom(28, 28, 48, 2, 1, 2026);
-    test_avx2_plane_bit_exact_geom(28, 28, 48, 2, 2, 2031);
-    test_avx2_plane_bit_exact_geom(16, 16, 64, 1, 1, 2027);
-    test_avx2_plane_bit_exact_geom(16, 16, 64, 1, 2, 2028);
-    test_avx2_plane_bit_exact_geom(8,   8, 64, 1, 2, 2029);
-    std::cout << "[PASS] test_avx2_early_exit_bit_exact (all 7 stride/dil geometries bit-exact!)\n";
+    test_avx2_plane_bit_exact_geom(32, 32, 64, 3, 2, 1, 2025);
+    test_avx2_plane_bit_exact_geom(32, 32, 64, 3, 2, 2, 2030);
+    test_avx2_plane_bit_exact_geom(28, 28, 48, 3, 2, 1, 2026);
+    test_avx2_plane_bit_exact_geom(28, 28, 48, 3, 2, 2, 2031);
+    test_avx2_plane_bit_exact_geom(16, 16, 64, 3, 1, 1, 2027);
+    test_avx2_plane_bit_exact_geom(16, 16, 64, 3, 1, 2, 2028);
+    test_avx2_plane_bit_exact_geom(16, 16, 64, 5, 1, 1, 2032);
+    test_avx2_plane_bit_exact_geom(8,   8, 64, 5, 1, 1, 2033);
+    std::cout << "[PASS] test_avx2_early_exit_bit_exact (all 8 stride/dil/5x5 geometries bit-exact!)\n";
 }
 
 static void test_sparse_fuzzy_tm_noisy_synthetic() {

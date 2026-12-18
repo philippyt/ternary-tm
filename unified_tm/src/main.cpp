@@ -136,6 +136,8 @@ int main(int argc, char** argv) {
     int drop_den_ov = -1;
     int neg_hard_ov = -1;
     int subspace_ov = 1;
+    int view_mode = 0;
+    int dense_k5 = 0;
     int jt_margin_ov = -1;
     int w_max_jr = 1024;
     int p_den_jr = 3;
@@ -177,6 +179,8 @@ int main(int argc, char** argv) {
         else if (a == "--drop-den" && i + 1 < argc) drop_den_ov = std::stoi(argv[++i]);
         else if (a == "--neg-hard" && i + 1 < argc) neg_hard_ov = std::stoi(argv[++i]);
         else if (a == "--subspace" && i + 1 < argc) subspace_ov = std::stoi(argv[++i]);
+        else if (a == "--view" && i + 1 < argc) view_mode = std::stoi(argv[++i]);
+        else if (a == "--k5" && i + 1 < argc) dense_k5 = std::stoi(argv[++i]);
         else if (a == "--jt-margin" && i + 1 < argc) jt_margin_ov = std::stoi(argv[++i]);
         else if (a == "--w-max-jr" && i + 1 < argc) w_max_jr = std::stoi(argv[++i]);
         else if (a == "--p-den-jr" && i + 1 < argc) p_den_jr = std::stoi(argv[++i]);
@@ -324,6 +328,8 @@ int main(int argc, char** argv) {
     cfg.seed = seed;
     cfg.cutout_size = cutout;
     cfg.use_subspace_routing = (subspace_ov != 0);
+    cfg.view_mode = view_mode;
+    cfg.dense_k5 = (dense_k5 != 0);
 
     if (preset == "tiny") {
         cfg.hires_clauses = 1200; cfg.hires2_clauses = 1200; cfg.mid_clauses = 1200;
@@ -362,7 +368,8 @@ int main(int argc, char** argv) {
 
     std::cout << "[UTM-Vision] " << cfg.H << "x" << cfg.W << "x" << cfg.C << " (" << cfg.num_classes << " cls)"
               << " | N_tr=" << n_train << " N_ev=" << n_eval << (val_split > 0 ? " [VAL]" : " [TEST]")
-              << " | L0=" << model.l0_C << "ch | K=" << model.total_clauses()
+              << " | view=" << cfg.view_mode << (cfg.dense_k5 ? "+k5" : "")
+              << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()
               << " | TrainTA=" << std::fixed << std::setprecision(2) << (model.train_state_bytes() / 1048576.0) << " MB"
               << " | T=" << cfg.T_margin << " S=" << cfg.spec_den << " drop=" << cfg.drop_num << "/" << cfg.drop_den
               << " | aug(flip=" << flip << ",sh=" << max_shift << ",deg=" << max_deg << ",jit=" << jitter << ",cut=" << cutout << ")"
@@ -403,7 +410,7 @@ int main(int argc, char** argv) {
         return 100.0 * ok / std::max(1, n_eval);
     };
 
-    const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 10);
+    const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 4);
     auto t0 = std::chrono::steady_clock::now();
     double best_1x = 0.0;
 
