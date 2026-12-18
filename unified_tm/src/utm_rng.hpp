@@ -17,11 +17,29 @@ static inline int ctz32(uint32_t x) {
 #endif
 }
 
+static inline int ctz64(uint64_t x) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<int>(idx);
+#else
+    return __builtin_ctzll(x);
+#endif
+}
+
 static inline int popcnt32(uint32_t x) {
 #if defined(_MSC_VER)
     return static_cast<int>(__popcnt(x));
 #else
     return __builtin_popcount(x);
+#endif
+}
+
+static inline int popcnt64(uint64_t x) {
+#if defined(_MSC_VER)
+    return static_cast<int>(__popcnt64(x));
+#else
+    return __builtin_popcountll(x);
 #endif
 }
 

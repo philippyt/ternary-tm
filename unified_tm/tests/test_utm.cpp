@@ -58,11 +58,19 @@ static void test_vision_gray_and_rgb_and_affine() {
     encode_vision_universal(rgb, m_c, sc);
     assert(m_c.H == 32 && m_c.W == 32 && m_c.C == 64);
 
-    // Verify View 1 (Steerable Bars + Adaptive Thresh + Hue Wheel) on both Grayscale and RGB!
-    encode_vision_view1(g, m_g, sc);
-    assert(m_g.H == 28 && m_g.W == 28 && m_g.C == 48);
-    encode_vision_view1(rgb, m_c, sc);
-    assert(m_c.H == 32 && m_c.W == 32 && m_c.C == 64);
+    // Verify View 1 (Steerable Bars + Adaptive Thresh + Hue Wheel) AND reuse_base=true bit-exactness!
+    TernaryMap m_g1, m_g1_reuse, m_c1, m_c1_reuse;
+    encode_vision_universal(g, m_g, sc);
+    encode_vision_view1(g, m_g1_reuse, sc, true);
+    encode_vision_view1(g, m_g1, sc, false);
+    assert(m_g1.H == 28 && m_g1.W == 28 && m_g1.C == 48);
+    assert(m_g1.data == m_g1_reuse.data);
+
+    encode_vision_universal(rgb, m_c, sc);
+    encode_vision_view1(rgb, m_c1_reuse, sc, true);
+    encode_vision_view1(rgb, m_c1, sc, false);
+    assert(m_c1.H == 32 && m_c1.W == 32 && m_c1.C == 64);
+    assert(m_c1.data == m_c1_reuse.data);
 
     // Verify 100-class UnifiedVisionTM (with dense 5x5 coarse/wide!) builds and runs cleanly!
     VisionConfig vc;
@@ -187,6 +195,55 @@ static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int k_patch, int
         if (cnt_ref > 0) {
             for (int q = 0; q < 11; ++q) assert(q_avx[q] == static_cast<uint8_t>(std::min(6, qsum[q])));
             assert(q_avx[11] == static_cast<uint8_t>(std::min(8, qsum[11])));
+        }
+    }
+
+    // Also verify 100% BIT-EXACT Harley-Seal CSA Evaluator (forward_csa == forward!)
+    BitChannelPlane bplane;
+    if (stride == 1) bplane.build_stride1(m);
+    else bplane.build_stride2(m);
+    ConvPatchHeadTM::ForwardCache fc_csa;
+    int pred_avx = head.forward(m, plane, fc, 0ULL, false);
+    int pred_csa = head.forward_csa(m, bplane, fc_csa, 0ULL, false);
+    assert(pred_avx == pred_csa);
+    assert(fc.class_scores == fc_csa.class_scores);
+    assert(fc.clause_fired == fc_csa.clause_fired);
+    for (int k = 0; k < 64; ++k) {
+        if (!fc.clause_fired[k]) continue;
+        for (int q = 0; q < 12; ++q) {
+            assert(fc.clause_quad[static_cast<size_t>(k) * 12 + q] == fc_csa.clause_quad[static_cast<size_t>(k) * 12 + q]);
+        }
+    }
+
+    // Also verify Two-Stage Bit-Parallel 256-Patch/Register Evaluator is 100% BIT-EXACT for M_MAX in {0, 1, 2, 3}!
+    for (int max_mis = 0; max_mis <= 3; ++max_mis) {
+        head.forward_bit(m, bplane, fc, max_mis, 0ULL, false);
+        for (int k = 0; k < 64; ++k) {
+            const uint8_t* q_bit = fc.clause_quad.data() + static_cast<size_t>(k) * 12;
+            if (head.bank.inc_count[k] == 0) {
+                for (int q = 0; q < 12; ++q) assert(q_bit[q] == 1);
+                continue;
+            }
+            int cnt_ref = 0, qsum[12] = {};
+            for (int oy = 0; oy < head.oH; ++oy) {
+                for (int ox = 0; ox < head.oW; ++ox) {
+                    int g = (stride == 1) ? (oy * head.sW + (head.sx + ox)) : (oy * head.sW + ox);
+                    extract_halfmajor_patch_i8(m, k_patch, dil, head.sy + oy * stride, head.sx + ox * stride,
+                                               oy, ox, head.oH, head.oW, patch.data());
+                    uint8_t gr = head.bank.eval_clause_vec_bit_ref(k, patch.data(), max_mis, 4);
+                    if (gr > 0) {
+                        ++cnt_ref;
+                        uint16_t qm = head.grid_quad_mask[g];
+                        for (int q = 0; q < 11; ++q) if (qm & (1U << q)) qsum[q] += gr;
+                        qsum[11] += gr;
+                    }
+                }
+            }
+            assert((cnt_ref > 0) == (fc.clause_fired[k] != 0));
+            if (cnt_ref > 0) {
+                for (int q = 0; q < 11; ++q) assert(q_bit[q] == static_cast<uint8_t>(std::min(6, qsum[q])));
+                assert(q_bit[11] == static_cast<uint8_t>(std::min(8, qsum[11])));
+            }
         }
     }
 }

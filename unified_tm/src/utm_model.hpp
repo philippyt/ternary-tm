@@ -37,6 +37,7 @@ struct VisionConfig {
     bool use_subspace_routing = true;
     int view_mode = 0; // 0 = HOG + Color Opponents; 1 = Steerable/Chroma HOG + Hue Wheel; 2 = Dual-View (60/40 V0+V1)
     bool dense_k5 = false; // If true, coarse & wide use dense 5x5 patches (zero extra stripped bytes!)
+    int bit_max_mis = -1;  // -1 = int8 graded Kleene; 0..3 = Bit-Parallel 256-patch/YMM bounded-mismatch Kleene!
     uint64_t seed = 42;
 };
 
@@ -58,6 +59,7 @@ struct ViewBranch {
     struct Workspace {
         TernaryMap m0, m1, m2, m4;
         ChannelPlane p1, p2, p4;
+        BitChannelPlane bp1, bp2, bp4;
         ConvPatchHeadTM::ForwardCache hires_c, hires2_c, mid_c, coarse_c, wide_c;
         FlatPyrHeadTM::ForwardCache pyr_c;
     };
@@ -122,16 +124,17 @@ struct ViewBranch {
     }
 
     void forward(const Image& img, VisionScratch& vsc, Workspace& bws, bool extra_down,
-                 uint64_t sample_seed, bool use_swa, int cutout_box, uint64_t cutout_seed) const {
+                 uint64_t sample_seed, bool use_swa, int cutout_box, uint64_t cutout_seed,
+                 int bit_max_mis = -1, bool reuse_v0_base = false) const {
         if (extra_down) {
-            encode_vision_dispatch(img, bws.m0, vsc, view_id);
+            encode_vision_dispatch(img, bws.m0, vsc, view_id, reuse_v0_base);
             if (cutout_box > 0 && cutout_seed != 0) {
                 FastRNG crng(cutout_seed);
                 if (crng.next_u32() & 1U) apply_kleene_cutout(bws.m0, crng, cutout_box);
             }
             ternary_pool_2x2(bws.m0, bws.m1, 1);
         } else {
-            encode_vision_dispatch(img, bws.m1, vsc, view_id);
+            encode_vision_dispatch(img, bws.m1, vsc, view_id, reuse_v0_base);
             if (cutout_box > 0 && cutout_seed != 0) {
                 FastRNG crng(cutout_seed);
                 if (crng.next_u32() & 1U) apply_kleene_cutout(bws.m1, crng, cutout_box);
@@ -139,17 +142,59 @@ struct ViewBranch {
         }
         const bool is_tr = (sample_seed != 0);
         const uint64_t vmix = (view_id == 0) ? 0ULL : 0x9E3779B97F4A7C15ULL;
+        if (bit_max_mis >= 0) {
+            if (has_hires || has_hires2) {
+                bws.bp1.build_stride2(bws.m1);
+                if (has_hires)  hires_head.forward_bit(bws.m1, bws.bp1, bws.hires_c,  bit_max_mis, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+                if (has_hires2) hires2_head.forward_bit(bws.m1, bws.bp1, bws.hires2_c, bit_max_mis, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+            }
+            if (has_mid || has_coarse || has_wide || has_pyr) {
+                ternary_pool_2x2(bws.m1, bws.m2, 1);
+                if (has_mid || has_coarse) {
+                    bws.bp2.build_stride1(bws.m2);
+                    if (has_mid)    mid_head.forward_bit(bws.m2, bws.bp2, bws.mid_c,    bit_max_mis, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                    if (has_coarse) coarse_head.forward_bit(bws.m2, bws.bp2, bws.coarse_c, bit_max_mis, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                }
+            }
+            if (has_wide || has_pyr) {
+                ternary_pool_2x2(bws.m2, bws.m4, 1);
+                if (has_wide) {
+                    bws.bp4.build_stride1(bws.m4);
+                    wide_head.forward_bit(bws.m4, bws.bp4, bws.wide_c, bit_max_mis, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
+                }
+                if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa);
+            }
+            return;
+        }
         if (has_hires || has_hires2) {
-            bws.p1.build_stride2(bws.m1);
-            if (has_hires)  hires_head.forward(bws.m1, bws.p1, bws.hires_c,  is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
-            if (has_hires2) hires2_head.forward(bws.m1, bws.p1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+            const bool csa_h1 = has_hires  && (hires_head.G_grid <= 256 && hires_head.n_blk >= 3 && hires_head.bank.max_included <= 80);
+            const bool csa_h2 = has_hires2 && (hires2_head.G_grid <= 256 && hires2_head.n_blk >= 3 && hires2_head.bank.max_included <= 80);
+            if (csa_h1 || csa_h2) bws.bp1.build_stride2(bws.m1);
+            if ((has_hires && !csa_h1) || (has_hires2 && !csa_h2)) bws.p1.build_stride2(bws.m1);
+            if (has_hires) {
+                if (csa_h1) hires_head.forward_csa(bws.m1, bws.bp1, bws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+                else        hires_head.forward(bws.m1, bws.p1, bws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+            }
+            if (has_hires2) {
+                if (csa_h2) hires2_head.forward_csa(bws.m1, bws.bp1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+                else        hires2_head.forward(bws.m1, bws.p1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+            }
         }
         if (has_mid || has_coarse || has_wide || has_pyr) {
             ternary_pool_2x2(bws.m1, bws.m2, 1);
             if (has_mid || has_coarse) {
-                bws.p2.build_stride1(bws.m2);
-                if (has_mid)    mid_head.forward(bws.m2, bws.p2, bws.mid_c,    is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
-                if (has_coarse) coarse_head.forward(bws.m2, bws.p2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                const bool csa_m = has_mid    && (mid_head.G_grid <= 256 && mid_head.n_blk >= 3 && mid_head.bank.max_included <= 80);
+                const bool csa_c = has_coarse && (coarse_head.G_grid <= 256 && coarse_head.n_blk >= 3 && coarse_head.bank.max_included <= 80);
+                if (csa_m || csa_c) bws.bp2.build_stride1(bws.m2);
+                if ((has_mid && !csa_m) || (has_coarse && !csa_c)) bws.p2.build_stride1(bws.m2);
+                if (has_mid) {
+                    if (csa_m) mid_head.forward_csa(bws.m2, bws.bp2, bws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                    else       mid_head.forward(bws.m2, bws.p2, bws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                }
+                if (has_coarse) {
+                    if (csa_c) coarse_head.forward_csa(bws.m2, bws.bp2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                    else       coarse_head.forward(bws.m2, bws.p2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                }
             }
         }
         if (has_wide || has_pyr) {
@@ -174,12 +219,13 @@ struct ViewBranch {
     }
 
     void backward_head(int h, int tl, const Workspace& bws, FastRNG& hrng,
-                       const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0) {
-        if (h == 0 && has_hires)       hires_head.backward_and_update(tl, bws.hires_c, hrng, comb_scores, T_comb, comb_pct);
-        else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, bws.hires2_c, hrng, comb_scores, T_comb, comb_pct);
-        else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, bws.mid_c, hrng, comb_scores, T_comb, comb_pct);
-        else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, bws.coarse_c, hrng, comb_scores, T_comb, comb_pct);
-        else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, bws.wide_c, hrng, comb_scores, T_comb, comb_pct);
+                       const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0,
+                       std::vector<int8_t>* tmp_p = nullptr) {
+        if (h == 0 && has_hires)       hires_head.backward_and_update(tl, bws.hires_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
+        else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, bws.hires2_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
+        else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, bws.mid_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
+        else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, bws.coarse_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
+        else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, bws.wide_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
         else if (h == 5 && has_pyr)    pyr_head.backward_and_update(tl, bws.pyr_c, hrng, comb_scores, T_comb, comb_pct);
     }
 
@@ -409,7 +455,8 @@ struct UnifiedVisionTM {
                 bool use_swa = false, int cutout_box = 0, uint64_t cutout_seed = 0) const {
         if (ws.br.size() != branches.size()) ws.br.resize(branches.size());
         for (size_t b = 0; b < branches.size(); ++b) {
-            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed);
+            bool reuse_base = (b > 0 && branches[0].view_id == 0 && branches[b].view_id == 1);
+            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed, cfg.bit_max_mis, reuse_base);
         }
         ws.scores.resize(cfg.num_classes);
         int best_y = 0;
@@ -498,19 +545,32 @@ struct UnifiedVisionTM {
                 joint_bias[hardest_w] = std::clamp(joint_bias[hardest_w] - step, -b_lim, b_lim);
             }
         }
-        const int total_h = static_cast<int>(branches.size()) * 6;
+        const int n_br = static_cast<int>(branches.size());
+        const int total_h = n_br * 6;
         std::vector<uint64_t> h_seeds(total_h);
         for (int h = 0; h < total_h; ++h) h_seeds[h] = rng.next_u64();
 
+        // Schedule largest conv heads (0..3) across branches first so dynamic(1) avoids tail stragglers
+        std::vector<int> job_order;
+        job_order.reserve(total_h);
+        for (int h = 0; h < 6; ++h) {
+            for (int br_i = 0; br_i < n_br; ++br_i) job_order.push_back(br_i * 6 + h);
+        }
+
         const int nth = std::min(omp_get_max_threads(), total_h);
-        #pragma omp parallel for schedule(dynamic, 1) num_threads(nth)
-        for (int hi = 0; hi < total_h; ++hi) {
-            int br_i = hi / 6;
-            int h = hi % 6;
-            FastRNG hrng(h_seeds[hi]);
-            for (int b = 0; b < bN; ++b) {
-                const int* cs = (comb_pct > 0 && T_comb > 0) ? ws_arr[b].scores.data() : nullptr;
-                branches[br_i].backward_head(h, imgs[b].label, ws_arr[b].br[br_i], hrng, cs, T_comb, comb_pct);
+        #pragma omp parallel num_threads(nth)
+        {
+            std::vector<int8_t> tmp_p;
+            #pragma omp for schedule(dynamic, 1)
+            for (int ji = 0; ji < total_h; ++ji) {
+                int hi = job_order[ji];
+                int br_i = hi / 6;
+                int h = hi % 6;
+                FastRNG hrng(h_seeds[hi]);
+                for (int b = 0; b < bN; ++b) {
+                    const int* cs = (comb_pct > 0 && T_comb > 0) ? ws_arr[b].scores.data() : nullptr;
+                    branches[br_i].backward_head(h, imgs[b].label, ws_arr[b].br[br_i], hrng, cs, T_comb, comb_pct, &tmp_p);
+                }
             }
         }
     }

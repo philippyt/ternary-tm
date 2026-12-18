@@ -189,10 +189,15 @@ inline Image affine_image_int(const Image& src, int deg, int scale_q10, int shea
                 for (int c = 0; c < C; ++c) out.px[static_cast<size_t>(c) * H * W + y * W + x] = 0;
                 continue;
             }
-            int ix0 = clamp_i(x0, 0, W - 1);
-            int ix1 = clamp_i(x0 + 1, 0, W - 1);
-            int iy0 = clamp_i(y0, 0, H - 1);
-            int iy1 = clamp_i(y0 + 1, 0, H - 1);
+            auto reflect_i = [](int v, int lim) {
+                if (v < 0) v = -v;
+                if (v >= lim) v = 2 * lim - 2 - v;
+                return clamp_i(v, 0, lim - 1);
+            };
+            int ix0 = zero_border ? clamp_i(x0, 0, W - 1) : reflect_i(x0, W);
+            int ix1 = zero_border ? clamp_i(x0 + 1, 0, W - 1) : reflect_i(x0 + 1, W);
+            int iy0 = zero_border ? clamp_i(y0, 0, H - 1) : reflect_i(y0, H);
+            int iy1 = zero_border ? clamp_i(y0 + 1, 0, H - 1) : reflect_i(y0 + 1, H);
             int wx0 = 1024 - fx, wx1 = fx;
             int wy0 = 1024 - fy, wy1 = fy;
 

@@ -143,6 +143,9 @@ int main(int argc, char** argv) {
     int p_den_jr = 3;
     int jr_swa_mode = 0;  // 0 = warm Q4 EMA (alpha=1/8); 1 = reset to exact equal-weight SWA over JR
     int jr_drop_den = 0;  // 0 = off during JR; e.g. 8 = drop 1/8 clauses during JR
+    int eval_tta_jr = 0;  // If >0, also log TTA every N JR epochs (for validation round-count tuning!)
+    int bit_max_mis = -1; // -1 = bit-exact CSA graded; 0..3 = Two-Stage Bit-Parallel bounded-mismatch Kleene!
+    int batch_ov = 0;     // 0 = auto (threads * 4)
     int comb_tr_ep = 0;   // Epoch to enable combined-vote TR feedback (0 = off; e.g. 5 = warm up Ep 1..4)
     int comb_tr_pct = 75; // Combined-vote blend % during combined TR (100 = pure combined, 75 = 75% comb + 25% head)
     int comb_tr_mult = 5; // T_comb = cfg.T_margin * comb_tr_mult
@@ -192,6 +195,9 @@ int main(int argc, char** argv) {
         else if (a == "--p-den-jr" && i + 1 < argc) p_den_jr = std::stoi(argv[++i]);
         else if (a == "--jr-swa-mode" && i + 1 < argc) jr_swa_mode = std::stoi(argv[++i]);
         else if (a == "--jr-drop-den" && i + 1 < argc) jr_drop_den = std::stoi(argv[++i]);
+        else if (a == "--eval-tta-jr" && i + 1 < argc) eval_tta_jr = std::stoi(argv[++i]);
+        else if (a == "--bit-mis" && i + 1 < argc) bit_max_mis = std::stoi(argv[++i]);
+        else if (a == "--batch" && i + 1 < argc) batch_ov = std::stoi(argv[++i]);
         else if (a == "--comb-tr-ep" && i + 1 < argc) comb_tr_ep = std::stoi(argv[++i]);
         else if (a == "--comb-tr-pct" && i + 1 < argc) comb_tr_pct = std::stoi(argv[++i]);
         else if (a == "--comb-tr-mult" && i + 1 < argc) comb_tr_mult = std::stoi(argv[++i]);
@@ -341,6 +347,7 @@ int main(int argc, char** argv) {
     cfg.use_subspace_routing = (subspace_ov != 0);
     cfg.view_mode = view_mode;
     cfg.dense_k5 = (dense_k5 != 0);
+    cfg.bit_max_mis = bit_max_mis;
 
     if (preset == "tiny") {
         cfg.hires_clauses = 1200; cfg.hires2_clauses = 1200; cfg.mid_clauses = 1200;
@@ -388,8 +395,9 @@ int main(int argc, char** argv) {
     }
     const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 4);
     const int comb_T = cfg.T_margin * std::max(1, comb_tr_mult);
-    std::cout << (cfg.dense_k5 ? "+k5" : "")
-              << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()
+    std::cout << (cfg.dense_k5 ? "+k5" : "");
+    if (cfg.bit_max_mis >= 0) std::cout << "+bitM" << cfg.bit_max_mis;
+    std::cout << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()
               << " | TrainTA=" << std::fixed << std::setprecision(2) << (model.train_state_bytes() / 1048576.0) << " MB"
               << " | T=" << cfg.T_margin << " jm=" << jt_margin;
     if (comb_tr_ep > 0) std::cout << " combTR(ep>=" << comb_tr_ep << "," << comb_tr_pct << "%,Tc=" << comb_T << ")";
@@ -402,7 +410,7 @@ int main(int argc, char** argv) {
     std::iota(order.begin(), order.end(), 0);
     FastRNG master_rng(seed + 1337ULL);
 
-    const int batch_sz = std::max(8, threads * 4);
+    const int batch_sz = (batch_ov > 0) ? batch_ov : std::max(16, threads * 8);
     std::vector<UnifiedVisionTM::Workspace> tr_ws(batch_sz);
     std::vector<Image> batch_imgs(batch_sz);
     std::vector<uint64_t> batch_seeds(batch_sz), batch_cseeds(batch_sz);
@@ -501,6 +509,10 @@ int main(int argc, char** argv) {
         std::cout << "  Ep " << std::setw(2) << ep << (is_jr ? " [JR]" : " [TR]")
                   << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
                   << " | 1x=" << acc_1x << "%";
+        if (is_jr && eval_tta_jr > 0 && tta_views > 1 && ((ep - epochs) % eval_tta_jr == 0)) {
+            double jr_tta = eval_vision(model.joint_swa_count > 0, tta_views);
+            std::cout << " | " << tta_views << "x=" << jr_tta << "%";
+        }
         if (cfg.num_classes >= 20) std::cout << " (Top5=" << ep_top5 << "%)";
         std::cout << " | stripped=" << (model.compact_inference_bytes() / 1048576.0) << " MB"
                   << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;

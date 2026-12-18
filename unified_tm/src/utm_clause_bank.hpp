@@ -180,6 +180,429 @@ struct TernaryClauseBank {
         return static_cast<uint8_t>(g > grade_cap ? grade_cap : g);
     }
 
+    static inline void csa256(__m256i& sum, __m256i& carry, __m256i a, __m256i b, __m256i c) {
+        __m256i t = _mm256_xor_si256(a, b);
+        sum = _mm256_xor_si256(t, c);
+        carry = _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(t, c));
+    }
+
+    // Branchless 12-region spatial pyramid accumulator from 4 grade-threshold 256-bit masks (g1..g4).
+    static inline int accum_quads_from_gmasks(const __m256i& g1, const __m256i& g2,
+                                              const __m256i& g3, const __m256i& g4,
+                                              const uint64_t quad_mask64[12][4],
+                                              int quad_cap, int global_cap,
+                                              uint8_t quad_out[12],
+                                              uint32_t* fire_masks32_out,
+                                              int* first_fire_g) {
+        alignas(32) uint64_t m1[4], m2[4], m3[4], m4[4];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(m1), g1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(m2), g2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(m3), g3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(m4), g4);
+
+        if (fire_masks32_out) {
+            for (int w = 0; w < 4; ++w) {
+                fire_masks32_out[2 * w]     = static_cast<uint32_t>(m1[w]);
+                fire_masks32_out[2 * w + 1] = static_cast<uint32_t>(m1[w] >> 32);
+            }
+        }
+        if (first_fire_g) {
+            int fg = -1;
+            for (int w = 0; w < 4; ++w) {
+                if (m1[w]) { fg = (w << 6) + ctz64(m1[w]); break; }
+            }
+            *first_fire_g = fg;
+        }
+
+        const int total_fires = popcnt64(m1[0]) + popcnt64(m1[1]) + popcnt64(m1[2]) + popcnt64(m1[3]);
+        const bool any_g2 = (m2[0] | m2[1] | m2[2] | m2[3]) != 0;
+        const bool any_g3 = any_g2 && ((m3[0] | m3[1] | m3[2] | m3[3]) != 0);
+        const bool any_g4 = any_g3 && ((m4[0] | m4[1] | m4[2] | m4[3]) != 0);
+
+        for (int q = 0; q < 11; ++q) {
+            const uint64_t* qm = quad_mask64[q];
+            int s = popcnt64(m1[0] & qm[0]) + popcnt64(m1[1] & qm[1]) + popcnt64(m1[2] & qm[2]) + popcnt64(m1[3] & qm[3]);
+            if (any_g2) s += popcnt64(m2[0] & qm[0]) + popcnt64(m2[1] & qm[1]) + popcnt64(m2[2] & qm[2]) + popcnt64(m2[3] & qm[3]);
+            if (any_g3) s += popcnt64(m3[0] & qm[0]) + popcnt64(m3[1] & qm[1]) + popcnt64(m3[2] & qm[2]) + popcnt64(m3[3] & qm[3]);
+            if (any_g4) s += popcnt64(m4[0] & qm[0]) + popcnt64(m4[1] & qm[1]) + popcnt64(m4[2] & qm[2]) + popcnt64(m4[3] & qm[3]);
+            quad_out[q] = static_cast<uint8_t>(s > quad_cap ? quad_cap : s);
+        }
+        int sg = total_fires;
+        if (any_g2) sg += popcnt64(m2[0]) + popcnt64(m2[1]) + popcnt64(m2[2]) + popcnt64(m2[3]);
+        if (any_g3) sg += popcnt64(m3[0]) + popcnt64(m3[1]) + popcnt64(m3[2]) + popcnt64(m3[3]);
+        if (any_g4) sg += popcnt64(m4[0]) + popcnt64(m4[1]) + popcnt64(m4[2]) + popcnt64(m4[3]);
+        quad_out[11] = static_cast<uint8_t>(sg > global_cap ? global_cap : sg);
+        return total_fires;
+    }
+
+    // 100% BIT-EXACT Bit-Sliced Harley-Seal CSA Graded Kleene Evaluator (256 patches per YMM, ~3.1x faster than int8!)
+    //   - Computes exact score = mat - 2*mis >= th across all <=256 grid positions simultaneously!
+    //   - Uses shifted unsigned sum S = score + 2*inc = sum(mat) + 2*sum(not_mis) in [0, 3*inc].
+    //   - bit_pair layout: [lit * 8 + {0..3: mat, 4..7: not_mis}] (both halves in ONE 64-byte cache line!).
+    inline int eval_clause_csa_exact(int k,
+                                     const uint64_t* bit_pair,
+                                     const uint64_t valid_masks64[4],
+                                     const uint64_t quad_mask64[12][4],
+                                     int n_valid_total,
+                                     int first_valid_g,
+                                     int grade_cap,
+                                     int quad_cap,
+                                     int global_cap,
+                                     uint8_t quad_out[12],
+                                     uint32_t* fire_masks32_out = nullptr,
+                                     int* first_fire_g = nullptr) const {
+        const uint16_t* lits = clause_lits_ptr(k);
+        const int inc = static_cast<int>(inc_count[k]);
+        if (inc == 0) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 1;
+            if (fire_masks32_out) {
+                for (int w = 0; w < 4; ++w) {
+                    fire_masks32_out[2 * w]     = static_cast<uint32_t>(valid_masks64[w]);
+                    fire_masks32_out[2 * w + 1] = static_cast<uint32_t>(valid_masks64[w] >> 32);
+                }
+            }
+            if (first_fire_g) *first_fire_g = first_valid_g;
+            return n_valid_total;
+        }
+
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i ones = _mm256_cmpeq_epi32(zero, zero);
+        __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, b4 = zero, b5 = zero, b6 = zero, b7 = zero;
+        const bool need_8bit = (inc > 42);
+
+        int i = 0;
+        if (!need_8bit) {
+            // Fast zero-spill 7-bit path (inc <= 42 => S <= 126 < 128)
+            for (; i + 4 <= inc; i += 4) {
+                const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
+                const __m256i* p1 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 1]) * 8);
+                const __m256i* p2 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 2]) * 8);
+                const __m256i* p3 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 3]) * 8);
+
+                __m256i c1a, c1b, c2a, c2b, c2c;
+                csa256(b0, c1a, b0, _mm256_loadu_si256(p0), _mm256_loadu_si256(p1));
+                csa256(b1, c2a, b1, _mm256_loadu_si256(p0 + 1), _mm256_loadu_si256(p1 + 1));
+                csa256(b0, c1b, b0, _mm256_loadu_si256(p2), _mm256_loadu_si256(p3));
+                csa256(b1, c2b, b1, _mm256_loadu_si256(p2 + 1), _mm256_loadu_si256(p3 + 1));
+                csa256(b1, c2c, b1, c1a, c1b);
+
+                __m256i c3a, c3b, c4;
+                csa256(b2, c3a, b2, c2a, c2b);
+                c3b = _mm256_and_si256(b2, c2c);
+                b2  = _mm256_xor_si256(b2, c2c);
+
+                csa256(b3, c4, b3, c3a, c3b);
+                __m256i k4 = _mm256_and_si256(b4, c4); b4 = _mm256_xor_si256(b4, c4);
+                __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+                b6 = _mm256_xor_si256(b6, k5);
+            }
+            for (; i < inc; ++i) {
+                const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
+                __m256i m = _mm256_loadu_si256(p0);
+                __m256i n = _mm256_loadu_si256(p0 + 1);
+                __m256i c1 = _mm256_and_si256(b0, m); b0 = _mm256_xor_si256(b0, m);
+                __m256i c2; csa256(b1, c2, b1, n, c1);
+                __m256i k2 = _mm256_and_si256(b2, c2); b2 = _mm256_xor_si256(b2, c2);
+                __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
+                __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
+                __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+                b6 = _mm256_xor_si256(b6, k5);
+            }
+        } else {
+            for (; i + 4 <= inc; i += 4) {
+                const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
+                const __m256i* p1 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 1]) * 8);
+                const __m256i* p2 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 2]) * 8);
+                const __m256i* p3 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 3]) * 8);
+
+                __m256i c1a, c1b, c2a, c2b, c2c;
+                csa256(b0, c1a, b0, _mm256_loadu_si256(p0), _mm256_loadu_si256(p1));
+                csa256(b1, c2a, b1, _mm256_loadu_si256(p0 + 1), _mm256_loadu_si256(p1 + 1));
+                csa256(b0, c1b, b0, _mm256_loadu_si256(p2), _mm256_loadu_si256(p3));
+                csa256(b1, c2b, b1, _mm256_loadu_si256(p2 + 1), _mm256_loadu_si256(p3 + 1));
+                csa256(b1, c2c, b1, c1a, c1b);
+
+                __m256i c3a, c3b, c4;
+                csa256(b2, c3a, b2, c2a, c2b);
+                c3b = _mm256_and_si256(b2, c2c);
+                b2  = _mm256_xor_si256(b2, c2c);
+
+                csa256(b3, c4, b3, c3a, c3b);
+                __m256i k4 = _mm256_and_si256(b4, c4); b4 = _mm256_xor_si256(b4, c4);
+                __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+                __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5);
+                b7 = _mm256_xor_si256(b7, k6);
+            }
+            for (; i < inc; ++i) {
+                const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
+                __m256i m = _mm256_loadu_si256(p0);
+                __m256i n = _mm256_loadu_si256(p0 + 1);
+                __m256i c1 = _mm256_and_si256(b0, m); b0 = _mm256_xor_si256(b0, m);
+                __m256i c2; csa256(b1, c2, b1, n, c1);
+                __m256i k2 = _mm256_and_si256(b2, c2); b2 = _mm256_xor_si256(b2, c2);
+                __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
+                __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
+                __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+                __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5);
+                b7 = _mm256_xor_si256(b7, k6);
+            }
+        }
+
+        const int th = kleene_threshold(inc);
+        const int Kadd = (need_8bit ? 256 : 128) - (th + 2 * inc);
+        __m256i cy = zero;
+        auto add_const_bit = [&](__m256i& b, int kbit) {
+            if (kbit) {
+                __m256i ncy = _mm256_or_si256(b, cy);
+                b = _mm256_xor_si256(_mm256_xor_si256(b, ones), cy);
+                cy = ncy;
+            } else {
+                __m256i ncy = _mm256_and_si256(b, cy);
+                b = _mm256_xor_si256(b, cy);
+                cy = ncy;
+            }
+        };
+        add_const_bit(b0, (Kadd >> 0) & 1);
+        add_const_bit(b1, (Kadd >> 1) & 1);
+        add_const_bit(b2, (Kadd >> 2) & 1);
+        add_const_bit(b3, (Kadd >> 3) & 1);
+        add_const_bit(b4, (Kadd >> 4) & 1);
+        add_const_bit(b5, (Kadd >> 5) & 1);
+        add_const_bit(b6, (Kadd >> 6) & 1);
+        if (need_8bit) add_const_bit(b7, (Kadd >> 7) & 1);
+
+        const __m256i v_valid = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(valid_masks64));
+        const __m256i v_fire = _mm256_and_si256(cy, v_valid);
+        if (_mm256_testz_si256(v_fire, v_fire)) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+            if (first_fire_g) *first_fire_g = -1;
+            return 0;
+        }
+
+        __m256i hi2 = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(b7, b6), _mm256_or_si256(b5, b4)),
+                                      _mm256_or_si256(b3, b2));
+        __m256i g1 = v_fire;
+        __m256i g2 = (grade_cap >= 2) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_or_si256(b1, b0))) : zero;
+        __m256i g3 = (grade_cap >= 3) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, b1)) : zero;
+        __m256i g4 = (grade_cap >= 4) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_and_si256(b1, b0))) : zero;
+        return accum_quads_from_gmasks(g1, g2, g3, g4, quad_mask64, quad_cap, global_cap,
+                                       quad_out, fire_masks32_out, first_fire_g);
+    }
+
+    // Scalar reference for Two-Stage Bounded-Mismatch Graded Kleene (M_MAX in 0..3):
+    //   - Patch fires iff mismatches <= max_mis AND exact Kleene score (mat - 2*mis) >= kleene_threshold(inc).
+    //   - Grade = min(grade_cap, (score - th) + 1).
+    inline uint8_t eval_clause_vec_bit_ref(int k, const int8_t* z, int max_mis, int grade_cap = 4) const {
+        const uint16_t* lits = clause_lits_ptr(k);
+        const int inc = static_cast<int>(inc_count[k]);
+        if (inc == 0) return 1;
+        int mis = 0, mat = 0;
+        for (int i = 0; i < inc; ++i) {
+            uint16_t code = lits[i];
+            int8_t zv = z[code >> 1];
+            if (zv == 0) continue;
+            bool is_neg = (code & 1U) != 0;
+            if (is_neg ? (zv < 0) : (zv > 0)) ++mat;
+            else if (++mis > max_mis) return 0;
+        }
+        int th = kleene_threshold(inc);
+        int score = mat - 2 * mis;
+        if (score < th) return 0;
+        int g = score - th + 1;
+        return static_cast<uint8_t>(g > grade_cap ? grade_cap : g);
+    }
+
+    // Two-Stage Bit-Parallel 256-Patch/YMM Bounded-Mismatch Graded Kleene Evaluator!
+    //   - Stage 1: Ultra-fast mismatch-only filter (1 load + 1 vpandn/lit for M=0!) with early exit on testz.
+    //   - Stage 2 (ONLY on clauses surviving Stage 1): Exact bit-parallel CSA for score = mat - 2*mis >= th
+    //     + branchless quad_mask64 popcnt64 (ZERO pixel loops!).
+    template <int M_MAX>
+    inline int eval_clause_bit_plane_t(int k,
+                                       const uint64_t* bit_mis,
+                                       const uint64_t valid_masks64[4],
+                                       const uint64_t quad_mask64[12][4],
+                                       int n_valid_total,
+                                       int first_valid_g,
+                                       int grade_cap,
+                                       int quad_cap,
+                                       int global_cap,
+                                       uint8_t quad_out[12],
+                                       uint32_t* fire_masks32_out = nullptr,
+                                       int* first_fire_g = nullptr) const {
+        const uint16_t* lits = clause_lits_ptr(k);
+        const int inc = static_cast<int>(inc_count[k]);
+        if (inc == 0) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 1;
+            if (fire_masks32_out) {
+                for (int w = 0; w < 4; ++w) {
+                    fire_masks32_out[2 * w]     = static_cast<uint32_t>(valid_masks64[w]);
+                    fire_masks32_out[2 * w + 1] = static_cast<uint32_t>(valid_masks64[w] >> 32);
+                }
+            }
+            if (first_fire_g) *first_fire_g = first_valid_g;
+            return n_valid_total;
+        }
+
+        // Stage 1: Mismatch-only filter (ZERO mat loads until a patch survives!)
+        const __m256i v_valid = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(valid_masks64));
+        __m256i a0 = v_valid, a1 = v_valid, a2 = v_valid, a3 = v_valid;
+        for (int i = 0; i < inc; ++i) {
+            const __m256i mis = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bit_mis + static_cast<size_t>(lits[i]) * 4));
+            if constexpr (M_MAX == 0) {
+                a0 = _mm256_andnot_si256(mis, a0);
+                if (((i & 1) == 1) && _mm256_testz_si256(a0, a0)) {
+                    for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+                    if (first_fire_g) *first_fire_g = -1;
+                    return 0;
+                }
+            } else if constexpr (M_MAX == 1) {
+                __m256i h0 = _mm256_and_si256(a0, mis);
+                a1 = _mm256_or_si256(_mm256_andnot_si256(mis, a1), h0);
+                a0 = _mm256_andnot_si256(mis, a0);
+                if (((i & 3) == 3) && _mm256_testz_si256(a1, a1)) {
+                    for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+                    if (first_fire_g) *first_fire_g = -1;
+                    return 0;
+                }
+            } else if constexpr (M_MAX == 2) {
+                __m256i h1 = _mm256_and_si256(a1, mis);
+                __m256i h0 = _mm256_and_si256(a0, mis);
+                a2 = _mm256_or_si256(_mm256_andnot_si256(mis, a2), h1);
+                a1 = _mm256_or_si256(_mm256_andnot_si256(mis, a1), h0);
+                a0 = _mm256_andnot_si256(mis, a0);
+                if (((i & 3) == 3) && _mm256_testz_si256(a2, a2)) {
+                    for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+                    if (first_fire_g) *first_fire_g = -1;
+                    return 0;
+                }
+            } else {
+                __m256i h2 = _mm256_and_si256(a2, mis);
+                __m256i h1 = _mm256_and_si256(a1, mis);
+                __m256i h0 = _mm256_and_si256(a0, mis);
+                a3 = _mm256_or_si256(_mm256_andnot_si256(mis, a3), h2);
+                a2 = _mm256_or_si256(_mm256_andnot_si256(mis, a2), h1);
+                a1 = _mm256_or_si256(_mm256_andnot_si256(mis, a1), h0);
+                a0 = _mm256_andnot_si256(mis, a0);
+                if (((i & 3) == 3) && _mm256_testz_si256(a3, a3)) {
+                    for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+                    if (first_fire_g) *first_fire_g = -1;
+                    return 0;
+                }
+            }
+        }
+        const __m256i v_stage1 = (M_MAX == 0) ? a0 : ((M_MAX == 1) ? a1 : ((M_MAX == 2) ? a2 : a3));
+        if (_mm256_testz_si256(v_stage1, v_stage1)) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+            if (first_fire_g) *first_fire_g = -1;
+            return 0;
+        }
+
+        // Stage 2: Exact bit-parallel Kleene match count (6-bit CSA for mat in [0..63]) + exact score = mat - 2*mis!
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i ones = _mm256_cmpeq_epi32(zero, zero);
+        __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, b4 = zero, b5 = zero;
+
+        // Pre-seed weight-2 bits with 2*(M_MAX - mis) so shifted score S = mat + 2*(M_MAX - mis) >= th + 2*M_MAX!
+        if constexpr (M_MAX == 1) {
+            b1 = a0; // +2 if mis==0, +0 if mis==1
+        } else if constexpr (M_MAX == 2) {
+            // mis==0 -> +4 (b2=1), mis==1 -> +2 (b1=1), mis==2 -> 0
+            b2 = a0;
+            b1 = _mm256_andnot_si256(a0, a1);
+        } else if constexpr (M_MAX >= 3) {
+            // mis==0 -> +6 (b2=1,b1=1), mis==1 -> +4 (b2=1), mis==2 -> +2 (b1=1), mis==3 -> 0
+            b2 = a1;
+            b1 = _mm256_or_si256(a0, _mm256_andnot_si256(a1, a2));
+        }
+
+        int i = 0;
+        for (; i + 4 <= inc; i += 4) {
+            __m256i m0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bit_mis + static_cast<size_t>(lits[i] ^ 1U) * 4));
+            __m256i m1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bit_mis + static_cast<size_t>(lits[i + 1] ^ 1U) * 4));
+            __m256i m2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bit_mis + static_cast<size_t>(lits[i + 2] ^ 1U) * 4));
+            __m256i m3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bit_mis + static_cast<size_t>(lits[i + 3] ^ 1U) * 4));
+            __m256i c1a, c1b, c2;
+            csa256(b0, c1a, b0, m0, m1);
+            csa256(b0, c1b, b0, m2, m3);
+            csa256(b1, c2,  b1, c1a, c1b);
+            __m256i k2 = _mm256_and_si256(b2, c2); b2 = _mm256_xor_si256(b2, c2);
+            __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
+            __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
+            b5 = _mm256_xor_si256(b5, k4);
+        }
+        for (; i < inc; ++i) {
+            __m256i m = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bit_mis + static_cast<size_t>(lits[i] ^ 1U) * 4));
+            __m256i k0 = _mm256_and_si256(b0, m);  b0 = _mm256_xor_si256(b0, m);
+            __m256i k1 = _mm256_and_si256(b1, k0); b1 = _mm256_xor_si256(b1, k0);
+            __m256i k2 = _mm256_and_si256(b2, k1); b2 = _mm256_xor_si256(b2, k1);
+            __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
+            __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
+            b5 = _mm256_xor_si256(b5, k4);
+        }
+
+        // Compare S >= th + 2*M_MAX via 6-bit constant addition Kadd = 64 - (th + 2*M_MAX)
+        const int th = kleene_threshold(inc);
+        const int target = th + 2 * M_MAX;
+        if (target > inc + 2 * M_MAX) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+            if (first_fire_g) *first_fire_g = -1;
+            return 0;
+        }
+        const int Kadd = 64 - target;
+        __m256i cy = zero;
+        auto add_const_bit = [&](__m256i& b, int kbit) {
+            if (kbit) {
+                __m256i ncy = _mm256_or_si256(b, cy);
+                b = _mm256_xor_si256(_mm256_xor_si256(b, ones), cy);
+                cy = ncy;
+            } else {
+                __m256i ncy = _mm256_and_si256(b, cy);
+                b = _mm256_xor_si256(b, cy);
+                cy = ncy;
+            }
+        };
+        add_const_bit(b0, (Kadd >> 0) & 1);
+        add_const_bit(b1, (Kadd >> 1) & 1);
+        add_const_bit(b2, (Kadd >> 2) & 1);
+        add_const_bit(b3, (Kadd >> 3) & 1);
+        add_const_bit(b4, (Kadd >> 4) & 1);
+        add_const_bit(b5, (Kadd >> 5) & 1);
+
+        const __m256i v_fire = _mm256_and_si256(cy, v_stage1);
+        if (_mm256_testz_si256(v_fire, v_fire)) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+            if (first_fire_g) *first_fire_g = -1;
+            return 0;
+        }
+
+        __m256i hi2 = _mm256_or_si256(_mm256_or_si256(b5, b4), _mm256_or_si256(b3, b2));
+        __m256i g1 = v_fire;
+        __m256i g2 = (grade_cap >= 2) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_or_si256(b1, b0))) : zero;
+        __m256i g3 = (grade_cap >= 3) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, b1)) : zero;
+        __m256i g4 = (grade_cap >= 4) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_and_si256(b1, b0))) : zero;
+        return accum_quads_from_gmasks(g1, g2, g3, g4, quad_mask64, quad_cap, global_cap,
+                                       quad_out, fire_masks32_out, first_fire_g);
+    }
+
+    inline int eval_clause_bit_plane(int k,
+                                     int max_mis,
+                                     const uint64_t* bit_mis,
+                                     const uint64_t valid_masks64[4],
+                                     const uint64_t quad_mask64[12][4],
+                                     int n_valid_total,
+                                     int first_valid_g,
+                                     int grade_cap,
+                                     int quad_cap,
+                                     int global_cap,
+                                     uint8_t quad_out[12],
+                                     uint32_t* fire_masks32_out = nullptr,
+                                     int* first_fire_g = nullptr) const {
+        if (max_mis <= 0) return eval_clause_bit_plane_t<0>(k, bit_mis, valid_masks64, quad_mask64, n_valid_total, first_valid_g, grade_cap, quad_cap, global_cap, quad_out, fire_masks32_out, first_fire_g);
+        if (max_mis == 1) return eval_clause_bit_plane_t<1>(k, bit_mis, valid_masks64, quad_mask64, n_valid_total, first_valid_g, grade_cap, quad_cap, global_cap, quad_out, fire_masks32_out, first_fire_g);
+        if (max_mis == 2) return eval_clause_bit_plane_t<2>(k, bit_mis, valid_masks64, quad_mask64, n_valid_total, first_valid_g, grade_cap, quad_cap, global_cap, quad_out, fire_masks32_out, first_fire_g);
+        return eval_clause_bit_plane_t<3>(k, bit_mis, valid_masks64, quad_mask64, n_valid_total, first_valid_g, grade_cap, quad_cap, global_cap, quad_out, fire_masks32_out, first_fire_g);
+    }
+
     // Branchless pre-mapped LUT evaluator for FlatPyrHeadTM (eliminates 600k branch mispredicts/img!)
     inline uint8_t eval_clause_lut_graded(int k, const int8_t* lit_lut, int grade_cap = 16) const {
         const uint16_t* lits = clause_lits_ptr(k);

@@ -108,6 +108,178 @@ struct ChannelPlane {
     }
 };
 
+// L1-Resident 256-Bit Bitplane Representation (4 KB for stride-1, 16 KB for stride-2!):
+//   - Built via branchless AVX2 8x8 byte transpose + _mm_movemask_epi8 (~20x faster than ChannelPlane!)
+//   - Stores neg_bits (v == -1) at [+0..3] and pos_bits (v == +1) at [+4..7] per (parity, channel).
+//   - Kleene 0 has bit 0 in BOTH pos_bits and neg_bits!
+struct BitChannelPlane {
+    int H = 0, W = 0, C = 0;
+    int sH = 0, sW = 0, n_par = 1;
+    // Layout: [(par * C + ch) * 8 + {0..3: neg_bits (mis for pos lit), 4..7: pos_bits (mis for neg lit)}]
+    std::vector<uint64_t> bits;
+
+    static inline void transpose_8x8_u8(const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3,
+                                        const uint8_t* p4, const uint8_t* p5, const uint8_t* p6, const uint8_t* p7,
+                                        uint64_t out_rows[8]) {
+        __m128i t0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0)),
+                                       _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1)));
+        __m128i t1 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2)),
+                                       _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p3)));
+        __m128i t2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p4)),
+                                       _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p5)));
+        __m128i t3 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p6)),
+                                       _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p7)));
+        __m128i s0 = _mm_unpacklo_epi16(t0, t1), s1 = _mm_unpackhi_epi16(t0, t1);
+        __m128i s2 = _mm_unpacklo_epi16(t2, t3), s3 = _mm_unpackhi_epi16(t2, t3);
+        __m128i u0 = _mm_unpacklo_epi32(s0, s2), u1 = _mm_unpackhi_epi32(s0, s2);
+        __m128i u2 = _mm_unpacklo_epi32(s1, s3), u3 = _mm_unpackhi_epi32(s1, s3);
+        out_rows[0] = static_cast<uint64_t>(_mm_cvtsi128_si64(u0));
+        out_rows[1] = static_cast<uint64_t>(_mm_extract_epi64(u0, 1));
+        out_rows[2] = static_cast<uint64_t>(_mm_cvtsi128_si64(u1));
+        out_rows[3] = static_cast<uint64_t>(_mm_extract_epi64(u1, 1));
+        out_rows[4] = static_cast<uint64_t>(_mm_cvtsi128_si64(u2));
+        out_rows[5] = static_cast<uint64_t>(_mm_extract_epi64(u2, 1));
+        out_rows[6] = static_cast<uint64_t>(_mm_cvtsi128_si64(u3));
+        out_rows[7] = static_cast<uint64_t>(_mm_extract_epi64(u3, 1));
+    }
+
+    inline void build_stride1(const TernaryMap& m) {
+        H = m.H; W = m.W; C = m.C;
+        sH = H; sW = W; n_par = 1;
+        const int G = H * W;
+        assert(G <= 256);
+        bits.assign(static_cast<size_t>(C) * 8, 0ULL);
+        uint64_t* bptr = bits.data();
+        const int8_t* mdata = m.data.data();
+        const __m128i zero128 = _mm_setzero_si128();
+        static const uint8_t zbuf[128] = {};
+
+        for (int g0 = 0; g0 < G; g0 += 8) {
+            const int w = g0 >> 6, bshift = g0 & 63;
+            const uint8_t* ptrs[8];
+            for (int i = 0; i < 8; ++i) {
+                int g = g0 + i;
+                ptrs[i] = (g < G) ? reinterpret_cast<const uint8_t*>(mdata + static_cast<size_t>(g) * C) : zbuf;
+            }
+            int c0 = 0;
+            for (; c0 + 8 <= C; c0 += 8) {
+                uint64_t rows[8];
+                transpose_8x8_u8(ptrs[0] + c0, ptrs[1] + c0, ptrs[2] + c0, ptrs[3] + c0,
+                                 ptrs[4] + c0, ptrs[5] + c0, ptrs[6] + c0, ptrs[7] + c0, rows);
+                for (int ci = 0; ci < 8; ++ci) {
+                    __m128i v = _mm_cvtsi64_si128(static_cast<long long>(rows[ci]));
+                    uint64_t neg8 = static_cast<uint64_t>(_mm_movemask_epi8(v)) & 0xFFULL;
+                    uint64_t pos8 = static_cast<uint64_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(v, zero128))) & 0xFFULL;
+                    bptr[static_cast<size_t>(c0 + ci) * 8 + w]     |= (neg8 << bshift);
+                    bptr[static_cast<size_t>(c0 + ci) * 8 + 4 + w] |= (pos8 << bshift);
+                }
+            }
+            for (; c0 < C; ++c0) {
+                for (int i = 0; i < 8 && g0 + i < G; ++i) {
+                    int8_t v = static_cast<int8_t>(ptrs[i][c0]);
+                    if (v < 0)      bptr[static_cast<size_t>(c0) * 8 + w]     |= (1ULL << (bshift + i));
+                    else if (v > 0) bptr[static_cast<size_t>(c0) * 8 + 4 + w] |= (1ULL << (bshift + i));
+                }
+            }
+        }
+    }
+
+    inline void build_stride2(const TernaryMap& m) {
+        H = m.H; W = m.W; C = m.C;
+        sH = (H + 1) / 2; sW = (W + 1) / 2; n_par = 4;
+        const int G = sH * sW;
+        assert(G <= 256);
+        bits.assign(static_cast<size_t>(4 * C) * 8, 0ULL);
+        uint64_t* bptr = bits.data();
+        const int8_t* mdata = m.data.data();
+        const __m128i zero128 = _mm_setzero_si128();
+        static const uint8_t zbuf[128] = {};
+
+        for (int py = 0; py < 2; ++py) {
+            for (int px = 0; px < 2; ++px) {
+                const int par = (py << 1) | px;
+                uint64_t* pbase = bptr + static_cast<size_t>(par * C) * 8;
+                for (int g0 = 0; g0 < G; g0 += 8) {
+                    const int w = g0 >> 6, bshift = g0 & 63;
+                    const uint8_t* ptrs[8];
+                    for (int i = 0; i < 8; ++i) {
+                        int g = g0 + i;
+                        if (g < G) {
+                            int ry = g / sW, rx = g % sW;
+                            int y = (ry << 1) | py, x = (rx << 1) | px;
+                            ptrs[i] = (y < H && x < W)
+                                    ? reinterpret_cast<const uint8_t*>(mdata + (static_cast<size_t>(y) * W + x) * C)
+                                    : zbuf;
+                        } else {
+                            ptrs[i] = zbuf;
+                        }
+                    }
+                    int c0 = 0;
+                    for (; c0 + 8 <= C; c0 += 8) {
+                        uint64_t rows[8];
+                        transpose_8x8_u8(ptrs[0] + c0, ptrs[1] + c0, ptrs[2] + c0, ptrs[3] + c0,
+                                         ptrs[4] + c0, ptrs[5] + c0, ptrs[6] + c0, ptrs[7] + c0, rows);
+                        for (int ci = 0; ci < 8; ++ci) {
+                            __m128i v = _mm_cvtsi64_si128(static_cast<long long>(rows[ci]));
+                            uint64_t neg8 = static_cast<uint64_t>(_mm_movemask_epi8(v)) & 0xFFULL;
+                            uint64_t pos8 = static_cast<uint64_t>(_mm_movemask_epi8(_mm_cmpgt_epi8(v, zero128))) & 0xFFULL;
+                            pbase[static_cast<size_t>(c0 + ci) * 8 + w]     |= (neg8 << bshift);
+                            pbase[static_cast<size_t>(c0 + ci) * 8 + 4 + w] |= (pos8 << bshift);
+                        }
+                    }
+                    for (; c0 < C; ++c0) {
+                        for (int i = 0; i < 8 && g0 + i < G; ++i) {
+                            int8_t v = static_cast<int8_t>(ptrs[i][c0]);
+                            if (v < 0)      pbase[static_cast<size_t>(c0) * 8 + w]     |= (1ULL << (bshift + i));
+                            else if (v > 0) pbase[static_cast<size_t>(c0) * 8 + 4 + w] |= (1ULL << (bshift + i));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static inline __m256i shift256_vec(__m256i v, int delta) {
+        if (delta == 0) return v;
+        if (delta > 0) {
+            const int ws = delta >> 6, bs = delta & 63;
+            __m256i r;
+            if (ws == 0)      r = v;
+            else if (ws == 1) r = _mm256_and_si256(_mm256_permute4x64_epi64(v, 0x39), _mm256_set_epi64x(0, -1, -1, -1));
+            else if (ws == 2) r = _mm256_and_si256(_mm256_permute4x64_epi64(v, 0x4E), _mm256_set_epi64x(0, 0, -1, -1));
+            else if (ws == 3) r = _mm256_and_si256(_mm256_permute4x64_epi64(v, 0x93), _mm256_set_epi64x(0, 0, 0, -1));
+            else              return _mm256_setzero_si256();
+            if (bs != 0) {
+                __m256i lo = _mm256_srli_epi64(r, bs);
+                __m256i hi = _mm256_and_si256(_mm256_permute4x64_epi64(_mm256_slli_epi64(r, 64 - bs), 0x39),
+                                              _mm256_set_epi64x(0, -1, -1, -1));
+                r = _mm256_or_si256(lo, hi);
+            }
+            return r;
+        } else {
+            const int ad = -delta, ws = ad >> 6, bs = ad & 63;
+            __m256i r;
+            if (ws == 0)      r = v;
+            else if (ws == 1) r = _mm256_and_si256(_mm256_permute4x64_epi64(v, 0x93), _mm256_set_epi64x(-1, -1, -1, 0));
+            else if (ws == 2) r = _mm256_and_si256(_mm256_permute4x64_epi64(v, 0x4E), _mm256_set_epi64x(-1, -1, 0, 0));
+            else if (ws == 3) r = _mm256_and_si256(_mm256_permute4x64_epi64(v, 0x39), _mm256_set_epi64x(-1, 0, 0, 0));
+            else              return _mm256_setzero_si256();
+            if (bs != 0) {
+                __m256i hi = _mm256_slli_epi64(r, bs);
+                __m256i lo = _mm256_and_si256(_mm256_permute4x64_epi64(_mm256_srli_epi64(r, 64 - bs), 0x93),
+                                              _mm256_set_epi64x(-1, -1, -1, 0));
+                r = _mm256_or_si256(hi, lo);
+            }
+            return r;
+        }
+    }
+
+    static inline void shift256(const uint64_t src[4], int delta, uint64_t dst[4]) {
+        __m256i r = shift256_vec(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)), delta);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), r);
+    }
+};
+
 // Lazy single-patch extractor used ONLY on the ~1-2% of clauses receiving fired==1 feedback!
 inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch, int dilation,
                                        int cy, int cx, int oy, int ox, int oH, int oW,
@@ -177,11 +349,16 @@ struct ConvPatchHeadTM {
 
     // Precomputed zero-copy plane addressing (rebuilt ONCE in init()!)
     uint32_t valid_masks[8] = {};
+    uint64_t valid_masks64[4] = {};
+    uint64_t quad_mask64[12][4] = {};      // Precomputed 256-bit spatial region masks for branchless popcnt64!
     std::vector<uint16_t> grid_quad_mask; // [G_grid]
     std::vector<int16_t> grid_oy, grid_ox; // [G_grid]
     int loc_stride = 0;
     std::vector<int8_t> loc_plane;         // [12 * loc_stride]
     std::vector<int32_t> lit_off;          // [2 * D_total]: >=0 -> byte offset in ChannelPlane; <0 -> -(idx+1) in loc_plane
+    uint64_t loc_bit_mis[12][4] = {};      // Precomputed 256-bit mismatch masks for 6 loc tags x 2 pols
+    std::vector<int32_t> feat_bit_base;    // [D_total]: >=0 -> (par * C_in + ch) in BitChannelPlane; <0 -> -(loc_tag + 1)
+    std::vector<int16_t> feat_bit_delta;   // [D_total]: linear 256-bit shift delta for spatial feature f
 
     void init(int n_cls, int num_clauses, int h_in, int w_in, int c_in,
               int k_patch, int strd, FastRNG& rng,
@@ -259,6 +436,8 @@ struct ConvPatchHeadTM {
         assert(n_blk >= 1 && n_blk <= 8);
 
         for (int b = 0; b < 8; ++b) valid_masks[b] = 0;
+        for (int q = 0; q < 12; ++q) for (int w = 0; w < 4; ++w) quad_mask64[q][w] = 0ULL;
+        for (int t = 0; t < 12; ++t) for (int w = 0; w < 4; ++w) loc_bit_mis[t][w] = 0ULL;
         grid_quad_mask.assign(G_grid, 0);
         grid_oy.assign(G_grid, 0);
         grid_ox.assign(G_grid, 0);
@@ -287,6 +466,10 @@ struct ConvPatchHeadTM {
                 if (first_valid_g < 0) first_valid_g = g;
                 valid_masks[g >> 5] |= (1U << (g & 31));
                 grid_quad_mask[g] = qm;
+                for (int q = 0; q < 11; ++q) {
+                    if (qm & (1U << q)) quad_mask64[q][g >> 6] |= (1ULL << (g & 63));
+                }
+                quad_mask64[11][g >> 6] |= (1ULL << (g & 63));
                 grid_oy[g] = static_cast<int16_t>(oy);
                 grid_ox[g] = static_cast<int16_t>(ox);
 
@@ -296,15 +479,21 @@ struct ConvPatchHeadTM {
                     if (loc[t] > 0) {
                         loc_plane[static_cast<size_t>(t << 1) * loc_stride + g] = 1;
                         loc_plane[static_cast<size_t>((t << 1) | 1) * loc_stride + g] = -2;
+                        loc_bit_mis[(t << 1) | 1][g >> 6] |= (1ULL << (g & 63));
                     } else if (loc[t] < 0) {
                         loc_plane[static_cast<size_t>(t << 1) * loc_stride + g] = -2;
                         loc_plane[static_cast<size_t>((t << 1) | 1) * loc_stride + g] = 1;
+                        loc_bit_mis[t << 1][g >> 6] |= (1ULL << (g & 63));
                     }
                 }
             }
         }
+        for (int w = 0; w < 4; ++w) {
+            valid_masks64[w] = static_cast<uint64_t>(valid_masks[2 * w])
+                             | (static_cast<uint64_t>(valid_masks[2 * w + 1]) << 32);
+        }
 
-        // Precompute exact byte offsets into ChannelPlane (or loc_plane) for every literal [0..2*D_total)!
+        // Precompute exact byte offsets into ChannelPlane (or loc_plane) AND BitChannelPlane shift table!
         const int G_plane = sH * sW;
         const int pad_before = (stride == 1) ? (2 * W_in) : (2 * sW);
         const int pad_after  = (stride == 1) ? (2 * W_in + 64) : (2 * sW + 64);
@@ -313,11 +502,15 @@ struct ConvPatchHeadTM {
         const int half_k = K_patch / 2;
 
         lit_off.assign(static_cast<size_t>(2 * D_total), 0);
+        feat_bit_base.assign(D_total, -1);
+        feat_bit_delta.assign(D_total, 0);
         for (int f = 0; f < D_total; ++f) {
             if (f >= H_dim && f < H_dim + 6) {
                 int t = f - H_dim;
                 lit_off[f << 1]       = -(static_cast<int32_t>((t << 1) * loc_stride) + 1);
                 lit_off[(f << 1) | 1] = -(static_cast<int32_t>(((t << 1) | 1) * loc_stride) + 1);
+                feat_bit_base[f]  = -(t + 1);
+                feat_bit_delta[f] = 0;
             } else {
                 int half_idx = (f < H_dim) ? 0 : 1;
                 int local = (half_idx == 0) ? f : (f - H_dim - 6);
@@ -329,18 +522,25 @@ struct ConvPatchHeadTM {
 
                 int32_t delta = 0;
                 int par_off = 0;
+                int par_idx = 0;
+                int bdelta = 0;
                 if (stride == 1) {
-                    delta = pad_before + (sy + dy * dilation) * sW + (dx * dilation);
+                    bdelta = (sy + dy * dilation) * sW + (dx * dilation);
+                    delta = pad_before + bdelta;
                 } else {
                     int oy_base = sy + dy * dilation;
                     int ox_base = sx + dx * dilation;
                     int py = oy_base & 1, ry = oy_base >> 1;
                     int px = ox_base & 1, rx = ox_base >> 1;
-                    par_off = ((py << 1) | px) * par_sz;
-                    delta = pad_before + ry * sW + rx;
+                    par_idx = (py << 1) | px;
+                    par_off = par_idx * par_sz;
+                    bdelta = ry * sW + rx;
+                    delta = pad_before + bdelta;
                 }
                 lit_off[f << 1]       = par_off + (ch_global << 1) * ps + delta;
                 lit_off[(f << 1) | 1] = par_off + ((ch_global << 1) | 1) * ps + delta;
+                feat_bit_base[f]  = par_idx * C_in + ch_global;
+                feat_bit_delta[f] = static_cast<int16_t>(bdelta);
             }
         }
     }
@@ -403,6 +603,8 @@ struct ConvPatchHeadTM {
         const TernaryMap* in_map_ptr = nullptr;
         const int8_t* cached_plane_base = nullptr;
         std::vector<const int8_t*> lit_ptrs;
+        std::vector<uint64_t> bit_mis;    // [2 * D_total * 4] 256-bit mismatch masks (for forward_bit)
+        std::vector<uint64_t> bit_pair;   // [2 * D_total * 8] 64B-aligned {mat, not_mis} pairs (for forward_csa)
         std::vector<uint8_t> clause_fired;
         std::vector<uint8_t> clause_dropped;
         std::vector<uint8_t> clause_quad; // [K * Q_BINS]
@@ -411,6 +613,267 @@ struct ConvPatchHeadTM {
         std::vector<int> class_scores;
         std::vector<int16_t> tmp_cls16;
     };
+
+    inline int score_from_active(ForwardCache& cache, bool use_swa) const {
+        const bool swa_on = use_swa && (swa_count > 0);
+        const bool use_swa_snap = swa_on && (W_swa.size() == W.size());
+        cache.class_scores.assign(C_PAD, 0);
+        for (int y = 0; y < num_classes; ++y) {
+            cache.class_scores[y] = use_swa_snap ? bias_swa[y]
+                                  : (swa_on ? (swa_equal_mode ? static_cast<int>(bias_acc[y] / swa_count) : static_cast<int>((bias_acc[y] + 8) >> 4))
+                                            : bias[y]);
+        }
+
+        if (!swa_on || use_swa_snap) {
+            const int16_t* w_base = use_swa_snap ? W_swa.data() : W.data();
+            int* sc_ptr = cache.class_scores.data();
+            if (C_PAD == 16) {
+                __m256i sc0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr));
+                __m256i sc1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + 8));
+                for (int k : cache.active_clauses) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * 16;
+                    for (int q = 0; q < Q_BINS; ++q) {
+                        int a = qv[q];
+                        if (a == 0) continue;
+                        const int16_t* wr = wb + static_cast<size_t>(q) * 16;
+                        __m256i va = _mm256_set1_epi32(a);
+                        sc0 = _mm256_add_epi32(sc0, _mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr))), va));
+                        sc1 = _mm256_add_epi32(sc1, _mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + 8))), va));
+                    }
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr), sc0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + 8), sc1);
+            } else if (cur_w_max <= 256) {
+                if (static_cast<int>(cache.tmp_cls16.size()) < C_PAD) cache.tmp_cls16.resize(C_PAD);
+                int16_t* tmp = cache.tmp_cls16.data();
+                for (int k : cache.active_clauses) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * C_PAD;
+                    int q_list[Q_BINS];
+                    int nq = 0;
+                    for (int q = 0; q < Q_BINS; ++q) if (qv[q]) q_list[nq++] = q;
+                    if (nq == 0) continue;
+                    int q0 = q_list[0];
+                    const __m256i va0 = _mm256_set1_epi16(static_cast<int16_t>(qv[q0]));
+                    const int16_t* wr0 = wb + static_cast<size_t>(q0) * C_PAD;
+                    for (int y = 0; y < C_PAD; y += 16) {
+                        __m256i acc = _mm256_mullo_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr0 + y)), va0);
+                        for (int qi = 1; qi < nq; ++qi) {
+                            int q = q_list[qi];
+                            __m256i va = _mm256_set1_epi16(static_cast<int16_t>(qv[q]));
+                            const int16_t* wr = wb + static_cast<size_t>(q) * C_PAD;
+                            acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + y)), va));
+                        }
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(tmp + y), acc);
+                    }
+                    for (int y = 0; y < C_PAD; y += 16) {
+                        __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tmp + y));
+                        __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tmp + y + 8));
+                        __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)), _mm256_cvtepi16_epi32(lo));
+                        __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)), _mm256_cvtepi16_epi32(hi));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
+                    }
+                }
+            } else {
+                for (int k : cache.active_clauses) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * C_PAD;
+                    for (int q = 0; q < Q_BINS; ++q) {
+                        int a = qv[q];
+                        if (a == 0) continue;
+                        const int16_t* wr = wb + static_cast<size_t>(q) * C_PAD;
+                        const __m256i va = _mm256_set1_epi32(a);
+                        for (int y = 0; y < C_PAD; y += 16) {
+                            __m128i wlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y));
+                            __m128i whi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y + 8));
+                            __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)), _mm256_mullo_epi32(_mm256_cvtepi16_epi32(wlo), va));
+                            __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)), _mm256_mullo_epi32(_mm256_cvtepi16_epi32(whi), va));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int k : cache.active_clauses) {
+                const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                const int32_t* wb = W_acc.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
+                for (int q = 0; q < Q_BINS; ++q) {
+                    int a = qv[q];
+                    if (a == 0) continue;
+                    const int32_t* wr = wb + static_cast<size_t>(q) * C_PAD;
+                    for (int y = 0; y < num_classes; ++y) {
+                        int wv = swa_equal_mode ? (wr[y] / swa_count) : static_cast<int>((wr[y] + 8) >> 4);
+                        cache.class_scores[y] += a * wv;
+                    }
+                }
+            }
+        }
+
+        int best_y = 0;
+        for (int y = 1; y < num_classes; ++y) {
+            if (cache.class_scores[y] > cache.class_scores[best_y]) best_y = y;
+        }
+        return best_y;
+    }
+
+    // 100% BIT-EXACT Bit-Sliced Harley-Seal CSA Forward Pass (~3.1x faster clause eval, ~20x faster plane build!)
+    int forward_csa(const TernaryMap& in_map, const BitChannelPlane& bplane, ForwardCache& cache,
+                    uint64_t sample_seed = 0, bool use_swa = false) const {
+        const bool is_train = (sample_seed != 0);
+        cache.in_map_ptr = &in_map;
+
+        const size_t need_words = static_cast<size_t>(2 * D_total) * 8;
+        if (cache.bit_pair.size() != need_words) cache.bit_pair.resize(need_words);
+        uint64_t* bp_out = cache.bit_pair.data();
+        const uint64_t* bp_in = bplane.bits.data();
+        const __m256i ones = _mm256_cmpeq_epi32(_mm256_setzero_si256(), _mm256_setzero_si256());
+
+        for (int f = 0; f < D_total; ++f) {
+            int32_t bi = feat_bit_base[f];
+            uint64_t* lp = bp_out + static_cast<size_t>(f << 1) * 8;
+            uint64_t* ln = lp + 8;
+            if (bi < 0) {
+                int t = -bi - 1;
+                __m256i v_pos_mis = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(loc_bit_mis[t << 1]));
+                __m256i v_neg_mis = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(loc_bit_mis[(t << 1) | 1]));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(lp),     v_neg_mis);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(lp + 4), _mm256_xor_si256(v_pos_mis, ones));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(ln),     v_pos_mis);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(ln + 4), _mm256_xor_si256(v_neg_mis, ones));
+            } else {
+                const uint64_t* s_neg = bp_in + static_cast<size_t>(bi) * 8;
+                int delta = feat_bit_delta[f];
+                __m256i vn = BitChannelPlane::shift256_vec(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_neg)), delta);
+                __m256i vp = BitChannelPlane::shift256_vec(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s_neg + 4)), delta);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(lp),     vp);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(lp + 4), _mm256_xor_si256(vn, ones));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(ln),     vn);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(ln + 4), _mm256_xor_si256(vp, ones));
+            }
+        }
+
+        cache.clause_fired.assign(K, 0);
+        cache.clause_dropped.assign(K, 0);
+        if (cache.clause_quad.size() != static_cast<size_t>(K) * Q_BINS) {
+            cache.clause_quad.resize(static_cast<size_t>(K) * Q_BINS);
+        }
+        if (static_cast<int>(cache.best_g.size()) != K) cache.best_g.resize(K);
+        cache.active_clauses.clear();
+
+        const bool do_drop = is_train && (drop_num > 0 && drop_den > 1);
+        FastRNG local_rng(sample_seed ? sample_seed : 1ULL);
+        uint32_t fmasks[8];
+
+        for (int k = 0; k < K; ++k) {
+            if (do_drop && drop_clause_skip(sample_seed, k, drop_num, drop_den)) {
+                cache.clause_dropped[k] = 1;
+                continue;
+            }
+            uint8_t* qout = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+            int fg = -1;
+            int cnt = bank.eval_clause_csa_exact(k, bp_out, valid_masks64, quad_mask64, n_pos, first_valid_g,
+                                                 grade_cap, quad_cap, global_cap, qout,
+                                                 is_train ? fmasks : nullptr, &fg);
+            if (cnt > 0) {
+                cache.clause_fired[k] = 1;
+                cache.active_clauses.push_back(k);
+                if (is_train && cnt > 1) {
+                    int pick = static_cast<int>(local_rng.bounded(static_cast<uint32_t>(cnt)));
+                    int chosen = fg;
+                    for (int b = 0; b < n_blk; ++b) {
+                        uint32_t m = fmasks[b];
+                        int pc = popcnt32(m);
+                        if (pick < pc) {
+                            while (pick-- > 0) m &= m - 1U;
+                            chosen = b * 32 + ctz32(m);
+                            break;
+                        }
+                        pick -= pc;
+                    }
+                    cache.best_g[k] = static_cast<int16_t>(chosen);
+                } else {
+                    cache.best_g[k] = static_cast<int16_t>(fg >= 0 ? fg : first_valid_g);
+                }
+            }
+        }
+        return score_from_active(cache, use_swa);
+    }
+
+    // Fast Two-Stage Bit-Parallel 256-Patch/YMM Forward Pass (Bounded-Mismatch Graded Kleene, M in 0..3)
+    int forward_bit(const TernaryMap& in_map, const BitChannelPlane& bplane, ForwardCache& cache,
+                    int max_mis, uint64_t sample_seed = 0, bool use_swa = false) const {
+        const bool is_train = (sample_seed != 0);
+        cache.in_map_ptr = &in_map;
+
+        const size_t need_words = static_cast<size_t>(2 * D_total) * 4;
+        if (cache.bit_mis.size() != need_words) cache.bit_mis.resize(need_words);
+        uint64_t* bm = cache.bit_mis.data();
+        const uint64_t* bp = bplane.bits.data();
+        for (int f = 0; f < D_total; ++f) {
+            int32_t bi = feat_bit_base[f];
+            uint64_t* dpos = bm + static_cast<size_t>(f << 1) * 4;
+            uint64_t* dneg = dpos + 4;
+            if (bi < 0) {
+                int t = -bi - 1;
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dpos), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(loc_bit_mis[t << 1])));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dneg), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(loc_bit_mis[(t << 1) | 1])));
+            } else {
+                const uint64_t* s_neg = bp + static_cast<size_t>(bi) * 8;
+                int delta = feat_bit_delta[f];
+                BitChannelPlane::shift256(s_neg,     delta, dpos);
+                BitChannelPlane::shift256(s_neg + 4, delta, dneg);
+            }
+        }
+
+        cache.clause_fired.assign(K, 0);
+        cache.clause_dropped.assign(K, 0);
+        if (cache.clause_quad.size() != static_cast<size_t>(K) * Q_BINS) {
+            cache.clause_quad.resize(static_cast<size_t>(K) * Q_BINS);
+        }
+        if (static_cast<int>(cache.best_g.size()) != K) cache.best_g.resize(K);
+        cache.active_clauses.clear();
+
+        const bool do_drop = is_train && (drop_num > 0 && drop_den > 1);
+        FastRNG local_rng(sample_seed ? sample_seed : 1ULL);
+        uint32_t fmasks[8];
+
+        for (int k = 0; k < K; ++k) {
+            if (do_drop && drop_clause_skip(sample_seed, k, drop_num, drop_den)) {
+                cache.clause_dropped[k] = 1;
+                continue;
+            }
+            uint8_t* qout = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+            int fg = -1;
+            int cnt = bank.eval_clause_bit_plane(k, max_mis, bm, valid_masks64, quad_mask64, n_pos, first_valid_g,
+                                                 grade_cap, quad_cap, global_cap, qout,
+                                                 is_train ? fmasks : nullptr, &fg);
+            if (cnt > 0) {
+                cache.clause_fired[k] = 1;
+                cache.active_clauses.push_back(k);
+                if (is_train && cnt > 1) {
+                    int pick = static_cast<int>(local_rng.bounded(static_cast<uint32_t>(cnt)));
+                    int chosen = fg;
+                    for (int b = 0; b < n_blk; ++b) {
+                        uint32_t m = fmasks[b];
+                        int pc = popcnt32(m);
+                        if (pick < pc) {
+                            while (pick-- > 0) m &= m - 1U;
+                            chosen = b * 32 + ctz32(m);
+                            break;
+                        }
+                        pick -= pc;
+                    }
+                    cache.best_g[k] = static_cast<int16_t>(chosen);
+                } else {
+                    cache.best_g[k] = static_cast<int16_t>(fg >= 0 ? fg : first_valid_g);
+                }
+            }
+        }
+        return score_from_active(cache, use_swa);
+    }
 
     int forward(const TernaryMap& in_map, const ChannelPlane& plane, ForwardCache& cache,
                 uint64_t sample_seed = 0, bool use_swa = false) const {
@@ -475,112 +938,7 @@ struct ConvPatchHeadTM {
                 }
             }
         }
-
-        const bool swa_on = use_swa && (swa_count > 0);
-        const bool use_swa_snap = swa_on && (W_swa.size() == W.size());
-        cache.class_scores.assign(C_PAD, 0);
-        for (int y = 0; y < num_classes; ++y) {
-            cache.class_scores[y] = use_swa_snap ? bias_swa[y]
-                                  : (swa_on ? (swa_equal_mode ? static_cast<int>(bias_acc[y] / swa_count) : static_cast<int>((bias_acc[y] + 8) >> 4))
-                                            : bias[y]);
-        }
-
-        if (!swa_on || use_swa_snap) {
-            const int16_t* w_base = use_swa_snap ? W_swa.data() : W.data();
-            int* sc_ptr = cache.class_scores.data();
-            if (C_PAD == 16) {
-                // Fast register-resident 16-class path (MNIST/K-MNIST/F-MNIST/CIFAR-10)!
-                __m256i sc0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr));
-                __m256i sc1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + 8));
-                for (int k : cache.active_clauses) {
-                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * 16;
-                    for (int q = 0; q < Q_BINS; ++q) {
-                        int a = qv[q];
-                        if (a == 0) continue;
-                        const int16_t* wr = wb + static_cast<size_t>(q) * 16;
-                        __m256i va = _mm256_set1_epi32(a);
-                        sc0 = _mm256_add_epi32(sc0, _mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr))), va));
-                        sc1 = _mm256_add_epi32(sc1, _mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + 8))), va));
-                    }
-                }
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr), sc0);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + 8), sc1);
-            } else if (cur_w_max <= 256) {
-                // 16-wide int16 AVX2 bin-fused path for 100/200 classes (max 12*8*256 = 24,576 < 32,767!)
-                // Eliminates 5-8x sc_ptr load/store traffic and doubles SIMD lane width!
-                if (static_cast<int>(cache.tmp_cls16.size()) < C_PAD) cache.tmp_cls16.resize(C_PAD);
-                int16_t* tmp = cache.tmp_cls16.data();
-                for (int k : cache.active_clauses) {
-                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * C_PAD;
-                    int q_list[Q_BINS];
-                    int nq = 0;
-                    for (int q = 0; q < Q_BINS; ++q) if (qv[q]) q_list[nq++] = q;
-                    if (nq == 0) continue;
-                    int q0 = q_list[0];
-                    const __m256i va0 = _mm256_set1_epi16(static_cast<int16_t>(qv[q0]));
-                    const int16_t* wr0 = wb + static_cast<size_t>(q0) * C_PAD;
-                    for (int y = 0; y < C_PAD; y += 16) {
-                        __m256i acc = _mm256_mullo_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr0 + y)), va0);
-                        for (int qi = 1; qi < nq; ++qi) {
-                            int q = q_list[qi];
-                            __m256i va = _mm256_set1_epi16(static_cast<int16_t>(qv[q]));
-                            __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb + static_cast<size_t>(q) * C_PAD + y));
-                            acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(wv, va));
-                        }
-                        __m128i lo = _mm256_castsi256_si128(acc);
-                        __m128i hi = _mm256_extracti128_si256(acc, 1);
-                        __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)), _mm256_cvtepi16_epi32(lo));
-                        __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)), _mm256_cvtepi16_epi32(hi));
-                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
-                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
-                    }
-                }
-                (void)tmp;
-            } else {
-                for (int k : cache.active_clauses) {
-                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * C_PAD;
-                    for (int q = 0; q < Q_BINS; ++q) {
-                        int a = qv[q];
-                        if (a == 0) continue;
-                        const int16_t* wr = wb + static_cast<size_t>(q) * C_PAD;
-                        const __m256i va = _mm256_set1_epi32(a);
-                        for (int y = 0; y < C_PAD; y += 16) {
-                            __m128i wlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y));
-                            __m128i whi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y + 8));
-                            __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)),
-                                                          _mm256_mullo_epi32(_mm256_cvtepi16_epi32(wlo), va));
-                            __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)),
-                                                          _mm256_mullo_epi32(_mm256_cvtepi16_epi32(whi), va));
-                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
-                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
-                        }
-                    }
-                }
-            }
-        } else {
-            for (int k : cache.active_clauses) {
-                const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-                const int32_t* wb = W_acc.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
-                for (int q = 0; q < Q_BINS; ++q) {
-                    int a = qv[q];
-                    if (a == 0) continue;
-                    const int32_t* wr = wb + static_cast<size_t>(q) * C_PAD;
-                    for (int y = 0; y < num_classes; ++y) {
-                        int wv = swa_equal_mode ? (wr[y] / swa_count) : static_cast<int>((wr[y] + 8) >> 4);
-                        cache.class_scores[y] += a * wv;
-                    }
-                }
-            }
-        }
-
-        int best_y = 0;
-        for (int y = 1; y < num_classes; ++y) {
-            if (cache.class_scores[y] > cache.class_scores[best_y]) best_y = y;
-        }
-        return best_y;
+        return score_from_active(cache, use_swa);
     }
 
     void update_joint_weights(int true_label, int hardest_wrong,
@@ -611,11 +969,13 @@ struct ConvPatchHeadTM {
     }
 
     void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng,
-                             const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0) {
+                             const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0,
+                             std::vector<int8_t>* tmp_p_buf = nullptr) {
         const int T = T_margin;
         const int denom = 2 * T;
         const bool use_comb = (comb_scores != nullptr && T_comb > 0 && comb_pct > 0);
-        std::vector<int8_t> tmp_p;
+        std::vector<int8_t> local_tmp;
+        std::vector<int8_t>& tmp_p = tmp_p_buf ? *tmp_p_buf : local_tmp;
 
         auto update_class = [&](int y, bool is_pos) {
             uint32_t prob_num = 0, prob_den = static_cast<uint32_t>(denom);
@@ -638,10 +998,13 @@ struct ConvPatchHeadTM {
                 bias[y] = std::clamp(bias[y] + b_delta, -T * 2, T * 2);
             }
 
+            const bool always_fire = (prob_num >= prob_den);
+            const uint32_t p_thresh = always_fire ? 0xFFFFFFFFU
+                                    : static_cast<uint32_t>((static_cast<uint64_t>(prob_num) << 32) / prob_den);
             for (int k : cache.active_clauses) {
-                const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-                int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
-                if (rng.bernoulli(prob_num, prob_den)) {
+                if (always_fire || rng.next_u32() < p_thresh) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
                     for (int q = 0; q < Q_BINS; ++q) {
                         int a = qv[q];
                         if (a == 0) continue;
@@ -654,7 +1017,7 @@ struct ConvPatchHeadTM {
 
             for (int k : class_clauses[y]) {
                 if (cache.clause_dropped[k]) continue;
-                if (!rng.bernoulli(prob_num, prob_den)) continue;
+                if (!always_fire && rng.next_u32() >= p_thresh) continue;
                 int8_t pol = owner_pol[k];
                 uint8_t fired = cache.clause_fired[k];
                 bool do_t1 = (is_pos && pol > 0) || (!is_pos && pol < 0);
