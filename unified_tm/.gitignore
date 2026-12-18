@@ -1,0 +1,9 @@
+# Unified TM build artifacts, downloaded datasets, and temporary checkpoints
+build/
+data/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.ckpt
+scores_*.bin
