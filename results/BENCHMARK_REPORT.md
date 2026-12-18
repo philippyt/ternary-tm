@@ -2,7 +2,7 @@
 
 - **Engine:** `unified_tm` (`UnifiedVisionTM` Dual-View 60/40 + Bit-Exact Harley-Seal CSA for vision; `SparseFuzzyTM` inverted-index for sparse text/tabular)
 - **Hardware:** `AMD Ryzen 7 9800X3D 8-Core Processor` (`8` threads, `/arch:AVX2`, 100% pure integer)
-- **Git Hash:** `1a1a039`
+- **Git Hash:** `2922c64`
 - **Protocol:** 3 fixed seeds (`42, 101, 202`), held-out validation split, test evaluated once at pre-fixed final round (zero peak picking). All raw logs/scores in `results/raw/`, figures in `results/plots/`.
 
 ## 0. Bit-Exact Reproducibility Verification
@@ -22,6 +22,7 @@
 | IMDb Sentiment | `SparseFuzzyTM` | 91.35 ± 0.63 | — | 89.28 ± 0.10 | **89.28 ± 0.10** | 100.00 ± 0.00 | 100.00 ± 0.00 | 89.28 ± 0.10 | 88.8 / 89.7 |
 | Amazon Sales (20% Train Noise, Clean Test) | `SparseFuzzyTM` | 81.63 ± 0.33 | — | 98.32 ± 0.23 | **98.32 ± 0.23** | 99.45 ± 0.10 | 100.00 ± 0.00 | 63.24 ± 2.03 | 0.0 / 99.4 |
 | Amazon Sales (20% Train+Test Noise, FPTM Protocol) | `SparseFuzzyTM` | 82.50 ± 0.64 | — | 83.01 ± 0.40 | **83.01 ± 0.40** | 87.84 ± 0.20 | 100.00 ± 0.00 | 41.32 ± 0.97 | 2.5 / 97.2 |
+| CIFAR-10 | `Dual-View CSA` | 80.93 ± 0.36 | 82.55 ± 0.23 | 79.90 ± 0.37 | **81.75 ± 0.13** | 92.21 ± 0.10 | 98.71 ± 0.04 | 81.51 ± 0.14 | 62.4 / 92.9 |
 
 ## 2. Efficiency & Footprint
 
@@ -33,6 +34,7 @@
 | IMDb Sentiment | 1,000 | 67.6 ± 0.4 | 62.50 | 0.20 ± 0.00 | 1,654,264 | 107.1 ± 0.1 | 18.5 ± 1.3 | 0.92 ± 0.07 | 1410734 (0.00 ms) | — |
 | Amazon Sales (20% Train Noise, Clean Test) | 400 | 56.1 ± 0.6 | 1.05 | 0.07 ± 0.00 | 560,504 | 6.9 ± 0.0 | 0.3 ± 0.0 | 0.01 ± 0.00 | 7004821 (0.00 ms) | — |
 | Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 400 | 55.7 ± 0.4 | 1.05 | 0.07 ± 0.00 | 557,272 | 6.9 ± 0.0 | 0.3 ± 0.0 | 0.01 ± 0.00 | 8068676 (0.00 ms) | — |
+| CIFAR-10 | 56,000 | 50.2 ± 0.0 | 53.35 | 11.16 ± 0.00 | 93,583,221 | 541.6 ± 0.5 | 777.8 ± 113.4 | 22.88 ± 3.33 | 2362 (0.43 ms) | 172 (5.87 ms) |
 
 ## 3. Inside the Model (Sparsity, Kleene-0 Unknown Rate, LOO Ablation & Abstention)
 
@@ -44,6 +46,7 @@
 | IMDb Sentiment | 346 (34.6%) | 99.7% | Single Sparse | avg_nnz=179.3 | 92.64 ± 0.11% | 95.04 ± 0.12% | 96.59 ± 0.14% |
 | Amazon Sales (20% Train Noise, Clean Test) | 50 (12.5%) | 99.9% | Single Sparse | avg_nnz=3.0 | 99.84 ± 0.03% | 99.93 ± 0.10% | 100.00 ± 0.00% |
 | Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 49 (12.2%) | 99.9% | Single Sparse | avg_nnz=3.0 | 87.62 ± 0.21% | 90.23 ± 0.20% | 91.60 ± 0.32% |
+| CIFAR-10 | 7717 (13.8%) | 48.9% | V0: +10.13% / V1: +3.15% | hires:+9.25%, mid:+2.69%, coarse:+1.32% | 86.04 ± 0.28% | 90.02 ± 0.19% | 93.30 ± 0.04% |
 
 ## 4. Reproducibility Ledger (Git Hash, Seeds, Model SHA-256, Full Config)
 
@@ -67,6 +70,9 @@
 | Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 42 | `1a1a039` | 82.00 / — | 82.46 / — | `1b6217bc96f3b9ca` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
 | Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 101 | `1a1a039` | 83.40 / — | 83.14 / — | `e3ff5a94d589d127` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
 | Amazon Sales (20% Train+Test Noise, FPTM Protocol) | 202 | `1a1a039` | 82.10 / — | 83.42 / — | `9053173b4bf07111` | `--clauses 400 --T 200 --S 32 --max-inc 200 --grade-cap 16 --min-match 1 --drop-den 4 --fdrop-den 8 --w-max 128 --epochs 16 --jr-epochs 4` |
+| CIFAR-10 | 42 | `f3f8048` | 81.44 / 82.88 | 79.69 / 81.63 | `41368b25b133f602` | `--preset small --clauses 56000 --view 2 --k5 1 --batch 32 --T 10400 --jt-margin 41600 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 1 --cutout 6 --epochs 22 --jr-epochs 12 --tta 14` |
+| CIFAR-10 | 101 | `f3f8048` | 80.64 / 82.42 | 79.60 / 81.69 | `f78a1b2c5467b3cd` | `--preset small --clauses 56000 --view 2 --k5 1 --batch 32 --T 10400 --jt-margin 41600 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 1 --cutout 6 --epochs 22 --jr-epochs 12 --tta 14` |
+| CIFAR-10 | 202 | `f3f8048` | 80.72 / 82.36 | 80.42 / 81.94 | `e143bf2799fe45eb` | `--preset small --clauses 56000 --view 2 --k5 1 --batch 32 --T 10400 --jt-margin 41600 --S 128 --max-inc 40 --drop-den 4 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --flip 1 --max-shift 2 --max-deg 6 --jitter 1 --cutout 6 --epochs 22 --jr-epochs 12 --tta 14` |
 
 ## 7. Per-Class Accuracy Breakdown (Test Set, Mean Over 3 Seeds)
 
@@ -99,3 +105,8 @@
 | 1-star | 2-star | 3-star | 4-star | 5-star |
 |---:|---:|---:|---:|---:|
 | 2.45% | 10.91% | 83.33% | 97.22% | 6.90% |
+
+### CIFAR-10
+| plane | car | bird | cat | deer | dog | frog | horse | ship | truck |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 84.97% | 92.60% | 70.73% | 62.43% | 77.17% | 69.93% | 92.53% | 85.60% | 90.37% | 91.20% |

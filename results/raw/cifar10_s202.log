@@ -1,0 +1,37 @@
+[UTM-Vision] 32x32x3 (10 cls) | N_tr=45000 N_ev=5000 [VAL] | view=dual(V0:33600/T=6240+V1:22400/T=4160)+k5 L0=64ch | K=56000 | TrainTA=53.35 MB | T=10400 jm=41600 combTR(ep>=5,75%,Tc=52000) jr(w=512,swa=eq,drop=1/8) S=128 drop=1/4 | aug(flip=1,sh=2,deg=6,jit=1,cut=6) | subspace=1 | threads=8
+  Ep  1 [TR] | tr=47.05% | 1x=63.80% | stripped=10.23 MB | 21.1s
+  Ep  2 [TR] | tr=57.91% | 1x=64.04% | stripped=10.47 MB | 45.6s
+  Ep  3 [TR] | tr=61.47% | 1x=69.10% | stripped=10.62 MB | 70.2s
+  Ep  4 [TR] | tr=63.51% | 1x=71.16% | stripped=10.73 MB | 94.9s
+  Ep  5 [TR] | tr=62.35% | 1x=72.96% | stripped=10.78 MB | 119.4s
+  Ep  6 [TR] | tr=63.91% | 1x=74.32% | stripped=10.82 MB | 143.8s
+  Ep  7 [TR] | tr=65.47% | 1x=74.76% | stripped=10.86 MB | 168.3s
+  Ep  8 [TR] | tr=65.94% | 1x=74.66% | stripped=10.90 MB | 192.7s
+  Ep  9 [TR] | tr=67.03% | 1x=75.34% | stripped=10.93 MB | 217.2s
+  Ep 10 [TR] | tr=68.19% | 1x=75.96% | stripped=10.96 MB | 241.6s
+  Ep 11 [TR] | tr=68.29% | 1x=75.62% | stripped=10.98 MB | 266.2s
+  Ep 12 [TR] | tr=68.41% | 1x=75.58% | stripped=11.01 MB | 290.7s
+  Ep 13 [TR] | tr=68.91% | 1x=77.10% | stripped=11.03 MB | 316.2s
+  Ep 14 [TR] | tr=69.19% | 1x=76.40% | stripped=11.05 MB | 340.7s
+  Ep 15 [TR] | tr=69.54% | 1x=76.82% | stripped=11.06 MB | 365.3s
+  Ep 16 [TR] | tr=69.89% | 1x=77.80% | stripped=11.08 MB | 389.8s
+  Ep 17 [TR] | tr=70.20% | 1x=78.38% | stripped=11.09 MB | 414.4s
+  Ep 18 [TR] | tr=70.42% | 1x=77.80% | stripped=11.10 MB | 439.0s
+  Ep 19 [TR] | tr=70.40% | 1x=77.24% | stripped=11.12 MB | 463.6s
+  Ep 20 [TR] | tr=71.27% | 1x=75.42% | stripped=11.13 MB | 488.2s
+  Ep 21 [TR] | tr=70.99% | 1x=77.18% | stripped=11.14 MB | 512.7s
+  Ep 22 [TR] | tr=71.18% | 1x=77.44% | stripped=11.15 MB | 537.3s
+  Ep 23 [JR] | tr=83.30% | 1x=79.96% | stripped=11.15 MB | 561.4s
+  Ep 24 [JR] | tr=83.14% | 1x=80.52% | stripped=11.15 MB | 585.4s
+  Ep 25 [JR] | tr=82.96% | 1x=80.68% | stripped=11.15 MB | 610.1s
+  Ep 26 [JR] | tr=82.90% | 1x=80.78% | stripped=11.15 MB | 634.1s
+  Ep 27 [JR] | tr=82.57% | 1x=80.88% | stripped=11.15 MB | 657.8s
+  Ep 28 [JR] | tr=82.84% | 1x=80.98% | stripped=11.15 MB | 681.6s
+  Ep 29 [JR] | tr=82.58% | 1x=80.82% | stripped=11.15 MB | 705.5s
+  Ep 30 [JR] | tr=82.19% | 1x=81.00% | stripped=11.15 MB | 734.2s
+  Ep 31 [JR] | tr=82.43% | 1x=81.04% | stripped=11.15 MB | 761.7s
+  Ep 32 [JR] | tr=82.23% | 1x=80.84% | stripped=11.15 MB | 787.2s
+  Ep 33 [JR] | tr=82.37% | 1x=80.54% | stripped=11.15 MB | 812.0s
+  Ep 34 [JR] | tr=82.36% | 1x=80.72% | stripped=11.15 MB | 838.8s
+
+[FINAL] VAL 1x=80.72% / TTA(14x)=82.36% | TEST 1x=80.42% / TTA(14x)=81.94% | K=56000 | Stripped=11.15 MB | PeakRSS=541.8 MB

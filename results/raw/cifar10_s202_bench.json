@@ -1,0 +1,16 @@
+{
+  "task": "vision", "seed": 202, "threads": 8,
+  "n_train": 45000, "n_val": 5000, "n_test": 10000,
+  "K": 56000, "avg_lits": 50.1922,
+  "train_ta_bytes": 55946240,
+  "stripped_bytes": 11693522,
+  "stripped_bits": 93548176,
+  "total_train_s": 617.6104, "sec_per_ep": 18.1650,
+  "peak_rss_mb": 541.8242,
+  "tta_views": 14,
+  "val_1x": 80.7200, "val_tta": 82.3600,
+  "test_1x": 80.4200, "test_tta": 81.9400,
+  "test_top5_1x": 0.0000, "test_top5_tta": 0.0000,
+  "inf_1x_s": 4.0248, "inf_1x_ips": 2484.5893, "inf_1x_ms": 0.4025,
+  "inf_tta_s": 55.7126, "inf_tta_ips": 179.4927, "inf_tta_ms": 5.5713
+}
