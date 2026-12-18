@@ -125,6 +125,14 @@ static void test_vision_gray_and_rgb_and_affine() {
     vmd.prepare_swa_weights();
     int pd_swa = vmd.forward(rgb, wsd, 0ULL, true);
     assert(pd_swa >= 0 && pd_swa < 10);
+    // Verify equal-weight JR-SWA mode accumulates and prepares cleanly
+    vmd.reset_swa(true);
+    vmd.accumulate_swa();
+    vmd.accumulate_swa();
+    assert(vmd.joint_swa_equal_mode == true && vmd.joint_swa_count == 2);
+    vmd.prepare_swa_weights();
+    int pd_eq = vmd.forward(rgb, wsd, 0ULL, true);
+    assert(pd_eq >= 0 && pd_eq < 10);
     std::cout << "[PASS] test_vision_gray_and_rgb_and_affine (incl. 100-cls, 200-cls 64x64, & Dual-View 60/40)\n";
 }
 

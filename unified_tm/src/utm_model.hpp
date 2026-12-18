@@ -211,13 +211,13 @@ struct ViewBranch {
         if (has_pyr)    pyr_head.prepare_swa_weights();
     }
 
-    void reset_swa() {
-        if (has_hires)  hires_head.reset_swa();
-        if (has_hires2) hires2_head.reset_swa();
-        if (has_mid)    mid_head.reset_swa();
-        if (has_coarse) coarse_head.reset_swa();
-        if (has_wide)   wide_head.reset_swa();
-        if (has_pyr)    pyr_head.reset_swa();
+    void reset_swa(bool equal_weight = false) {
+        if (has_hires)  hires_head.reset_swa(equal_weight);
+        if (has_hires2) hires2_head.reset_swa(equal_weight);
+        if (has_mid)    mid_head.reset_swa(equal_weight);
+        if (has_coarse) coarse_head.reset_swa(equal_weight);
+        if (has_wide)   wide_head.reset_swa(equal_weight);
+        if (has_pyr)    pyr_head.reset_swa(equal_weight);
     }
 
     void decay_weights(int div) {
@@ -301,6 +301,7 @@ struct UnifiedVisionTM {
     std::vector<int32_t> joint_bias;
     std::vector<int64_t> joint_bias_acc;
     int joint_swa_count = 0;
+    bool joint_swa_equal_mode = false;
 
     static int split_clauses_60(int k_tot, int num_classes) {
         if (k_tot <= 0) return 0;
@@ -349,7 +350,9 @@ struct UnifiedVisionTM {
 
     void accumulate_swa() {
         for (auto& br : branches) br.accumulate_swa();
-        if (joint_swa_count == 0) {
+        if (joint_swa_equal_mode) {
+            for (int y = 0; y < cfg.num_classes; ++y) joint_bias_acc[y] += static_cast<int64_t>(joint_bias[y]);
+        } else if (joint_swa_count == 0) {
             for (int y = 0; y < cfg.num_classes; ++y) joint_bias_acc[y] = static_cast<int64_t>(joint_bias[y]) << 4;
         } else {
             for (int y = 0; y < cfg.num_classes; ++y) {
@@ -363,10 +366,11 @@ struct UnifiedVisionTM {
         for (auto& br : branches) br.prepare_swa_weights();
     }
 
-    void reset_swa() {
-        for (auto& br : branches) br.reset_swa();
+    void reset_swa(bool equal_weight = false) {
+        for (auto& br : branches) br.reset_swa(equal_weight);
         std::fill(joint_bias_acc.begin(), joint_bias_acc.end(), 0);
         joint_swa_count = 0;
+        joint_swa_equal_mode = equal_weight;
     }
 
     void decay_weights(int div) {
@@ -392,7 +396,8 @@ struct UnifiedVisionTM {
 
     inline int combined_score(const Workspace& ws, int y, bool use_swa) const {
         int s = (use_swa && joint_swa_count > 0)
-              ? static_cast<int>((joint_bias_acc[y] + 8) >> 4)
+              ? (joint_swa_equal_mode ? static_cast<int>(joint_bias_acc[y] / joint_swa_count)
+                                      : static_cast<int>((joint_bias_acc[y] + 8) >> 4))
               : joint_bias[y];
         for (size_t b = 0; b < branches.size(); ++b) {
             s += branches[b].branch_score(ws.br[b], y);
@@ -582,7 +587,8 @@ struct UnifiedVisionTM {
         for (const auto& br : branches) br.save_bin(os);
         os.write(reinterpret_cast<const char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
         os.write(reinterpret_cast<const char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
-        os.write(reinterpret_cast<const char*>(&joint_swa_count), sizeof(int));
+        int jtag = (joint_swa_equal_mode && joint_swa_count > 0) ? -joint_swa_count : joint_swa_count;
+        os.write(reinterpret_cast<const char*>(&jtag), sizeof(int));
     }
 
     void load_checkpoint(const std::string& path) {
@@ -591,7 +597,10 @@ struct UnifiedVisionTM {
         for (auto& br : branches) br.load_bin(is);
         is.read(reinterpret_cast<char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
         is.read(reinterpret_cast<char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
-        is.read(reinterpret_cast<char*>(&joint_swa_count), sizeof(int));
+        int jtag = 0;
+        is.read(reinterpret_cast<char*>(&jtag), sizeof(int));
+        joint_swa_equal_mode = (jtag < 0);
+        joint_swa_count = joint_swa_equal_mode ? -jtag : jtag;
     }
 };
 

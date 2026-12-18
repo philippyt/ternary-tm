@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
     std::string task = "vision"; // vision | sparse
     std::string train_path, test_path;
     std::string preset = "base"; // tiny | small | base | large
-    std::string save_path, load_path, save_scores_path;
+    std::string save_path, save_tr_path, load_path, save_scores_path;
     std::vector<std::string> merge_paths;
 
     int val_split = 0;
@@ -141,6 +141,8 @@ int main(int argc, char** argv) {
     int jt_margin_ov = -1;
     int w_max_jr = 1024;
     int p_den_jr = 3;
+    int jr_swa_mode = 0;  // 0 = warm Q4 EMA (alpha=1/8); 1 = reset to exact equal-weight SWA over JR
+    int jr_drop_den = 0;  // 0 = off during JR; e.g. 8 = drop 1/8 clauses during JR
     int comb_tr_ep = 0;   // Epoch to enable combined-vote TR feedback (0 = off; e.g. 5 = warm up Ep 1..4)
     int comb_tr_pct = 75; // Combined-vote blend % during combined TR (100 = pure combined, 75 = 75% comb + 25% head)
     int comb_tr_mult = 5; // T_comb = cfg.T_margin * comb_tr_mult
@@ -159,6 +161,7 @@ int main(int argc, char** argv) {
         else if (a == "--test" && i + 1 < argc) test_path = argv[++i];
         else if (a == "--preset" && i + 1 < argc) preset = argv[++i];
         else if (a == "--save" && i + 1 < argc) save_path = argv[++i];
+        else if (a == "--save-tr" && i + 1 < argc) save_tr_path = argv[++i];
         else if (a == "--load" && i + 1 < argc) load_path = argv[++i];
         else if (a == "--save-scores" && i + 1 < argc) save_scores_path = argv[++i];
         else if (a == "--merge-scores") {
@@ -187,6 +190,8 @@ int main(int argc, char** argv) {
         else if (a == "--jt-margin" && i + 1 < argc) jt_margin_ov = std::stoi(argv[++i]);
         else if (a == "--w-max-jr" && i + 1 < argc) w_max_jr = std::stoi(argv[++i]);
         else if (a == "--p-den-jr" && i + 1 < argc) p_den_jr = std::stoi(argv[++i]);
+        else if (a == "--jr-swa-mode" && i + 1 < argc) jr_swa_mode = std::stoi(argv[++i]);
+        else if (a == "--jr-drop-den" && i + 1 < argc) jr_drop_den = std::stoi(argv[++i]);
         else if (a == "--comb-tr-ep" && i + 1 < argc) comb_tr_ep = std::stoi(argv[++i]);
         else if (a == "--comb-tr-pct" && i + 1 < argc) comb_tr_pct = std::stoi(argv[++i]);
         else if (a == "--comb-tr-mult" && i + 1 < argc) comb_tr_mult = std::stoi(argv[++i]);
@@ -388,6 +393,7 @@ int main(int argc, char** argv) {
               << " | TrainTA=" << std::fixed << std::setprecision(2) << (model.train_state_bytes() / 1048576.0) << " MB"
               << " | T=" << cfg.T_margin << " jm=" << jt_margin;
     if (comb_tr_ep > 0) std::cout << " combTR(ep>=" << comb_tr_ep << "," << comb_tr_pct << "%,Tc=" << comb_T << ")";
+    if (jr_epochs > 0) std::cout << " jr(w=" << w_max_jr << ",swa=" << (jr_swa_mode ? "eq" : "ema") << ",drop=" << (jr_drop_den > 1 ? ("1/" + std::to_string(jr_drop_den)) : "0") << ")";
     std::cout << " S=" << cfg.spec_den << " drop=" << cfg.drop_num << "/" << cfg.drop_den
               << " | aug(flip=" << flip << ",sh=" << max_shift << ",deg=" << max_deg << ",jit=" << jitter << ",cut=" << cutout << ")"
               << " | subspace=" << cfg.use_subspace_routing << " | threads=" << threads << "\n" << std::flush;
@@ -433,7 +439,9 @@ int main(int argc, char** argv) {
     for (int ep = 1; ep <= epochs + jr_epochs; ++ep) {
         const bool is_jr = (ep > epochs);
         if (ep == epochs + 1) {
-            model.set_drop(0, 0); // Turn off Drop-Clause during pure Joint Margin Refinement (keep warm EMA!)
+            if (jr_drop_den > 1) model.set_drop(1U, static_cast<uint32_t>(jr_drop_den));
+            else model.set_drop(0, 0);
+            if (jr_swa_mode == 1) model.reset_swa(true);
         }
 
         for (int i = n_train - 1; i > 0; --i) {
@@ -448,11 +456,12 @@ int main(int argc, char** argv) {
 
         int tr_ok = 0;
         std::vector<uint64_t> aug_seeds(batch_sz);
+        const bool need_tr_seed = (!is_jr) || (jr_drop_den > 1);
         for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
             int bN = std::min(batch_sz, n_train - b0);
             for (int b = 0; b < bN; ++b) {
                 aug_seeds[b] = master_rng.next_u64() | 1ULL;
-                batch_seeds[b] = is_jr ? 0ULL : (master_rng.next_u64() | 1ULL);
+                batch_seeds[b] = need_tr_seed ? (master_rng.next_u64() | 1ULL) : 0ULL;
                 batch_cseeds[b] = cur_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
             }
             #pragma omp parallel for schedule(static) reduction(+:tr_ok)
@@ -470,7 +479,7 @@ int main(int argc, char** argv) {
                 model.backward_batch_joint_refine(batch_imgs.data(), tr_ws.data(), bN, master_rng,
                                                   jt_margin, 1U, static_cast<uint32_t>(p_den_jr), w_max_jr);
             }
-            if ((b0 + bN) % 10000 < batch_sz && ep >= 2) {
+            if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_jr)) {
                 model.accumulate_swa();
             }
         }
@@ -480,7 +489,10 @@ int main(int argc, char** argv) {
             std::cout << "  [Recycled " << rcnt << " dead clauses at ep " << ep << "]\n";
         }
         if (is_jr) model.decay_weights(64);
-        if (ep >= 2) model.accumulate_swa();
+        if (ep >= 2 || is_jr) model.accumulate_swa();
+        if (ep == epochs && !save_tr_path.empty()) {
+            model.save_checkpoint(save_tr_path);
+        }
 
         // Always report 1x (no-TTA) Top-1 (and Top-5 for >=20 classes); evaluate TTA at final epoch
         double ep_top5 = 0.0;
@@ -495,12 +507,14 @@ int main(int argc, char** argv) {
 
         if (acc_1x > best_1x) {
             best_1x = acc_1x;
-            if (!save_path.empty()) model.save_checkpoint(save_path);
+            if (!save_path.empty() && !(jr_swa_mode == 1 && is_jr)) model.save_checkpoint(save_path);
         }
     }
 
-    // Final evaluation: ALWAYS report BOTH 1x (no-TTA) AND requested TTA!
-    if (!save_path.empty() && (epochs + jr_epochs) > 0) {
+    // For equal-weight JR-SWA, always keep the complete averaged SWA trajectory rather than rolling back early
+    if (!save_path.empty() && jr_swa_mode == 1 && jr_epochs > 0) {
+        model.save_checkpoint(save_path);
+    } else if (!save_path.empty() && (epochs + jr_epochs) > 0) {
         model.load_checkpoint(save_path);
     }
     std::vector<int32_t> sc_1x, sc_tta;
