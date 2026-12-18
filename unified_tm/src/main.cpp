@@ -333,10 +333,10 @@ int main(int argc, char** argv) {
         cfg.wide_clauses = 2500;  cfg.pyr_clauses = 2000; cfg.T_margin = 2600;
     } else if (preset == "large") {
         cfg.hires_clauses = 8000; cfg.mid_clauses = 10000; cfg.coarse_clauses = 10000;
-        cfg.wide_clauses = 8000;  cfg.pyr_clauses = 6000;  cfg.T_margin = 4800;
-    } else { // base (~24k clauses)
+        cfg.wide_clauses = 8000;  cfg.pyr_clauses = 10000; cfg.T_margin = 5200;
+    } else { // base (~27k clauses)
         cfg.hires_clauses = 5000; cfg.mid_clauses = 6000; cfg.coarse_clauses = 6000;
-        cfg.wide_clauses = 4000;  cfg.pyr_clauses = 3000; cfg.T_margin = 3600;
+        cfg.wide_clauses = 4000;  cfg.pyr_clauses = 6000; cfg.T_margin = 4000;
     }
     if (clauses_ov > 0) {
         // Scale heads proportionally to requested total clauses
@@ -372,26 +372,34 @@ int main(int argc, char** argv) {
     std::iota(order.begin(), order.end(), 0);
     FastRNG master_rng(seed + 1337ULL);
 
-    const int batch_sz = std::max(1, threads);
+    const int batch_sz = std::max(8, threads * 4);
     std::vector<UnifiedVisionTM::Workspace> tr_ws(batch_sz);
     std::vector<Image> batch_imgs(batch_sz);
     std::vector<uint64_t> batch_seeds(batch_sz), batch_cseeds(batch_sz);
     std::vector<UnifiedVisionTM::Workspace> ev_ws(threads);
 
-    auto eval_vision = [&](bool use_swa, int views, std::vector<int32_t>* sc_out = nullptr) -> double {
-        int ok = 0;
+    auto eval_vision = [&](bool use_swa, int views, std::vector<int32_t>* sc_out = nullptr, double* top5_out = nullptr) -> double {
+        if (use_swa) model.prepare_swa_weights();
+        int ok = 0, ok5 = 0;
         if (sc_out) sc_out->assign(static_cast<size_t>(n_eval) * cfg.num_classes, 0);
-        #pragma omp parallel for reduction(+:ok) schedule(static)
+        #pragma omp parallel for reduction(+:ok,ok5) schedule(static)
         for (int i = 0; i < n_eval; ++i) {
             int tid = omp_get_thread_num();
             std::vector<int32_t> row_sc;
-            int pred = model.forward_tta(eval_pool[i], ev_ws[tid], use_swa, views, flip, zero_border,
-                                         sc_out ? &row_sc : nullptr);
-            if (pred == eval_pool[i].label) ++ok;
+            int pred = model.forward_tta(eval_pool[i], ev_ws[tid], use_swa, views, flip, zero_border, &row_sc);
+            int lbl = eval_pool[i].label;
+            if (pred == lbl) ++ok;
+            if (top5_out && cfg.num_classes >= 20) {
+                int higher = 0;
+                int32_t ls = row_sc[lbl];
+                for (int y = 0; y < cfg.num_classes; ++y) if (row_sc[y] > ls) ++higher;
+                if (higher < 5) ++ok5;
+            }
             if (sc_out) {
                 std::copy(row_sc.begin(), row_sc.end(), sc_out->data() + static_cast<size_t>(i) * cfg.num_classes);
             }
         }
+        if (top5_out) *top5_out = 100.0 * ok5 / std::max(1, n_eval);
         return 100.0 * ok / std::max(1, n_eval);
     };
 
@@ -417,26 +425,26 @@ int main(int argc, char** argv) {
         int cur_cut = is_jr ? std::max(0, cutout - 2) : cutout;
 
         int tr_ok = 0;
+        std::vector<uint64_t> aug_seeds(batch_sz);
         for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
             int bN = std::min(batch_sz, n_train - b0);
             for (int b = 0; b < bN; ++b) {
-                const Image& src = tr_ds.items[order[b0 + b]];
-                batch_imgs[b] = augment_image(src, master_rng, flip, cur_sh, cur_dg, jitter, zero_border);
+                aug_seeds[b] = master_rng.next_u64() | 1ULL;
                 batch_seeds[b] = is_jr ? 0ULL : (master_rng.next_u64() | 1ULL);
                 batch_cseeds[b] = cur_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
             }
             #pragma omp parallel for schedule(static) reduction(+:tr_ok)
             for (int b = 0; b < bN; ++b) {
+                FastRNG arng(aug_seeds[b]);
+                batch_imgs[b] = augment_image(tr_ds.items[order[b0 + b]], arng, flip, cur_sh, cur_dg, jitter, zero_border);
                 int pred = model.forward(batch_imgs[b], tr_ws[b], batch_seeds[b], false, cur_cut, batch_cseeds[b]);
                 if (pred == batch_imgs[b].label) ++tr_ok;
             }
-            for (int b = 0; b < bN; ++b) {
-                if (!is_jr) {
-                    model.backward_and_update(batch_imgs[b].label, tr_ws[b], master_rng);
-                } else {
-                    model.backward_joint_refine(batch_imgs[b].label, tr_ws[b], master_rng,
-                                                jt_margin, 1U, static_cast<uint32_t>(p_den_jr), w_max_jr);
-                }
+            if (!is_jr) {
+                model.backward_batch_and_update(batch_imgs.data(), tr_ws.data(), bN, master_rng);
+            } else {
+                model.backward_batch_joint_refine(batch_imgs.data(), tr_ws.data(), bN, master_rng,
+                                                  jt_margin, 1U, static_cast<uint32_t>(p_den_jr), w_max_jr);
             }
             if ((b0 + bN) % 10000 < batch_sz && (ep >= std::max(2, epochs - 3) || is_jr)) {
                 model.accumulate_swa();
@@ -447,16 +455,18 @@ int main(int argc, char** argv) {
             int rcnt = model.recycle_dead_clauses(master_rng, 4);
             std::cout << "  [Recycled " << rcnt << " dead clauses at ep " << ep << "]\n";
         }
-        if (is_jr) model.decay_weights(32);
+        if (is_jr) model.decay_weights(64);
         if (ep >= std::max(2, epochs - 3) || is_jr) model.accumulate_swa();
 
-        // Always report 1x (no-TTA) accuracy; evaluate TTA at final epoch
-        double acc_1x = eval_vision(model.joint_swa_count > 0, 1);
+        // Always report 1x (no-TTA) Top-1 (and Top-5 for >=20 classes); evaluate TTA at final epoch
+        double ep_top5 = 0.0;
+        double acc_1x = eval_vision(model.joint_swa_count > 0, 1, nullptr, cfg.num_classes >= 20 ? &ep_top5 : nullptr);
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::cout << "  Ep " << std::setw(2) << ep << (is_jr ? " [JR]" : " [TR]")
                   << " | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
-                  << " | 1x=" << acc_1x << "%"
-                  << " | stripped=" << (model.compact_inference_bytes() / 1048576.0) << " MB"
+                  << " | 1x=" << acc_1x << "%";
+        if (cfg.num_classes >= 20) std::cout << " (Top5=" << ep_top5 << "%)";
+        std::cout << " | stripped=" << (model.compact_inference_bytes() / 1048576.0) << " MB"
                   << " | " << std::setprecision(1) << elapsed << "s\n" << std::flush;
 
         if (acc_1x > best_1x) {
@@ -470,13 +480,18 @@ int main(int argc, char** argv) {
         model.load_checkpoint(save_path);
     }
     std::vector<int32_t> sc_1x, sc_tta;
-    double final_1x = eval_vision(model.joint_swa_count > 0, 1, (tta_views <= 1 && !save_scores_path.empty()) ? &sc_1x : nullptr);
+    double top5_1x = 0.0, top5_tta = 0.0;
+    double final_1x = eval_vision(model.joint_swa_count > 0, 1, (tta_views <= 1 && !save_scores_path.empty()) ? &sc_1x : nullptr, &top5_1x);
     double final_tta = final_1x;
     if (tta_views > 1) {
-        final_tta = eval_vision(model.joint_swa_count > 0, tta_views, !save_scores_path.empty() ? &sc_tta : nullptr);
+        final_tta = eval_vision(model.joint_swa_count > 0, tta_views, !save_scores_path.empty() ? &sc_tta : nullptr, &top5_tta);
     }
     std::cout << "\n[SUMMARY] 1x(NoTTA)=" << std::fixed << std::setprecision(2) << final_1x << "%";
-    if (tta_views > 1) std::cout << " | TTA(" << tta_views << "x)=" << final_tta << "%";
+    if (cfg.num_classes >= 20) std::cout << " (Top5=" << top5_1x << "%)";
+    if (tta_views > 1) {
+        std::cout << " | TTA(" << tta_views << "x)=" << final_tta << "%";
+        if (cfg.num_classes >= 20) std::cout << " (Top5=" << top5_tta << "%)";
+    }
     std::cout << " | K=" << model.total_clauses()
               << " | TrainTA=" << (model.train_state_bytes() / 1048576.0) << " MB"
               << " | StrippedInf=" << (model.compact_inference_bytes() / 1048576.0) << " MB\n";

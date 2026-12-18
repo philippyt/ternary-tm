@@ -14,13 +14,20 @@ struct Integral2D {
 
     void build(const int* src, int h, int w) {
         H = h; W = w;
-        ii.assign(static_cast<size_t>(h + 1) * (w + 1), 0);
         const int stride = w + 1;
+        const size_t need = static_cast<size_t>(h + 1) * stride;
+        if (ii.size() != need) ii.resize(need);
+        int* dst = ii.data();
+        std::fill(dst, dst + stride, 0);
         for (int y = 0; y < h; ++y) {
             int row_acc = 0;
+            const int* srow = src + y * w;
+            const int* prev = dst + y * stride;
+            int* cur = dst + (y + 1) * stride;
+            cur[0] = 0;
             for (int x = 0; x < w; ++x) {
-                row_acc += src[y * w + x];
-                ii[(y + 1) * stride + (x + 1)] = ii[y * stride + (x + 1)] + row_acc;
+                row_acc += srow[x];
+                cur[x + 1] = prev[x + 1] + row_acc;
             }
         }
     }
@@ -95,7 +102,7 @@ struct VisionScratch {
     std::vector<int> R, G, B, Y, RG, BY, GM, SAT;
     std::array<std::vector<int>, 8> E_u, E_s;
     std::array<Integral2D, 8> II_u, II_s;
-    Integral2D ii_Y, ii_R, ii_G, ii_B, ii_RG, ii_BY, ii_GM, ii_SAT;
+    Integral2D ii_Y, ii_RG, ii_BY, ii_GM, ii_SAT;
     std::vector<int> MAG;
     std::vector<uint8_t> DIR, NMS;
 };
@@ -137,6 +144,27 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
     const int mean_R = is_rgb ? (sum_R / std::max(1, N)) : mean_Y;
     const int mean_G = is_rgb ? (sum_G / std::max(1, N)) : mean_Y;
     const int mean_B = is_rgb ? (sum_B / std::max(1, N)) : mean_Y;
+
+    // Pure-integer per-image foreground quartiles (Q25/Q50/Q75 of Y > 8 via exact 64-bin histogram!)
+    // Exposes internal fabric folds/buttons/strokes identically across dark coats and bright shirts!
+    int fg_q25 = 64, fg_q50 = 128, fg_q75 = 192;
+    if (!is_rgb) {
+        int hist[64] = {0};
+        int fg_cnt = 0;
+        for (int i = 0; i < N; ++i) {
+            if (sc.Y[i] > 8) { ++hist[sc.Y[i] >> 2]; ++fg_cnt; }
+        }
+        if (fg_cnt >= 16) {
+            int acc = 0, t25 = fg_cnt / 4, t50 = fg_cnt / 2, t75 = (3 * fg_cnt) / 4;
+            bool g25 = false, g50 = false, g75 = false;
+            for (int b = 0; b < 64; ++b) {
+                acc += hist[b];
+                if (!g25 && acc >= t25) { fg_q25 = b * 4 + 2; g25 = true; }
+                if (!g50 && acc >= t50) { fg_q50 = b * 4 + 2; g50 = true; }
+                if (!g75 && acc >= t75) { fg_q75 = b * 4 + 2; g75 = true; }
+            }
+        }
+    }
 
     for (int b = 0; b < 8; ++b) {
         sc.E_u[b].assign(N, 0);
@@ -214,16 +242,13 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
     }
     sc.ii_Y.build(sc.Y.data(), H, W);
     if (is_rgb) {
-        sc.ii_R.build(sc.R.data(), H, W);
-        sc.ii_G.build(sc.G.data(), H, W);
-        sc.ii_B.build(sc.B.data(), H, W);
         sc.ii_RG.build(sc.RG.data(), H, W);
         sc.ii_BY.build(sc.BY.data(), H, W);
         sc.ii_GM.build(sc.GM.data(), H, W);
         sc.ii_SAT.build(sc.SAT.data(), H, W);
     }
 
-    // Step 3: Emit universal Kleene ternary channels
+    // Step 3: Emit universal Kleene ternary channels (ZERO integer divisions in pixel loop!)
     static constexpr uint8_t opp_dir[4] = {1, 0, 3, 2};
     for (int y = 0; y < H; ++y) {
         int ym = clamp_i(y - 1, 0, H - 1), yp = clamp_i(y + 1, 0, H - 1);
@@ -243,35 +268,38 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
                 tot_u8 += cu8[b];
                 tot_s4 += cs4[b];
             }
-            int tot4_norm = (tot_u4 * 16) / std::max(1, a4);
-            int tot8_norm = (tot_u8 * 64) / std::max(1, a8);
+            const int tot4_x16 = tot_u4 * 16;
+            const int tot8_x64 = tot_u8 * 64;
 
             // Ch 0..7: 4x4 Unsigned HOG (flat cells -> 0 Kleene abstain!)
-            if (tot4_norm < 450) {
+            if (tot4_x16 < 450 * a4) {
                 for (int b = 0; b < 8; ++b) dst[b] = 0;
             } else {
+                const int hi = tot_u4 * 2;
                 for (int b = 0; b < 8; ++b) {
-                    if (cu4[b] * 10 > tot_u4 * 2) dst[b] = 1;
+                    if (cu4[b] * 10 > hi) dst[b] = 1;
                     else if (cu4[b] * 16 < tot_u4) dst[b] = -1;
                     else dst[b] = 0;
                 }
             }
             // Ch 8..15: 8x8 Coarse Unsigned HOG
-            if (tot8_norm < 1800) {
+            if (tot8_x64 < 1800 * a8) {
                 for (int b = 0; b < 8; ++b) dst[8 + b] = 0;
             } else {
+                const int hi = tot_u8 * 2;
                 for (int b = 0; b < 8; ++b) {
-                    if (cu8[b] * 10 > tot_u8 * 2) dst[8 + b] = 1;
+                    if (cu8[b] * 10 > hi) dst[8 + b] = 1;
                     else if (cu8[b] * 16 < tot_u8) dst[8 + b] = -1;
                     else dst[8 + b] = 0;
                 }
             }
             // Ch 16..23: 4x4 Signed 0-360° HOG (distinguishes light->dark vs dark->light boundaries!)
-            if (tot4_norm < 450) {
+            if (tot4_x16 < 450 * a4) {
                 for (int b = 0; b < 8; ++b) dst[16 + b] = 0;
             } else {
+                const int hi = tot_s4 * 2;
                 for (int b = 0; b < 8; ++b) {
-                    if (cs4[b] * 10 > tot_s4 * 2) dst[16 + b] = 1;
+                    if (cs4[b] * 10 > hi) dst[16 + b] = 1;
                     else if (cs4[b] * 16 < tot_s4) dst[16 + b] = -1;
                     else dst[16 + b] = 0;
                 }
@@ -286,50 +314,50 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
             int rough = iabs(yc - y_tl) + iabs(yc - y_tc) + iabs(yc - y_tr) + iabs(yc - y_ml)
                       + iabs(yc - y_mr) + iabs(yc - y_bl) + iabs(yc - y_bc) + iabs(yc - y_br);
             int a3 = 1, a5 = 1, a7 = 1;
-            int m3_y = sc.ii_Y.box_sum(y - 1, x - 1, y + 1, x + 1, a3) / a3;
-            int m5_y = sc.ii_Y.box_sum(y - 2, x - 2, y + 2, x + 2, a5) / a5;
-            int m7_y = sc.ii_Y.box_sum(y - 3, x - 3, y + 3, x + 3, a7) / a7;
+            int s3_y = sc.ii_Y.box_sum(y - 1, x - 1, y + 1, x + 1, a3);
+            int s5_y = sc.ii_Y.box_sum(y - 2, x - 2, y + 2, x + 2, a5);
+            int s7_y = sc.ii_Y.box_sum(y - 3, x - 3, y + 3, x + 3, a7);
             int gx_y = y_mr - y_ml;
             int gy_y = y_bc - y_tc;
             bool is_thin = (sc.NMS[idx] != 0);
             uint8_t db = sc.DIR[idx];
 
             if (!is_rgb) {
-                // GRAYSCALE HALF 1 [Ch 24..47]: Ink thermometers + Multi-scale contrast + NMS contours + curvature
-                // Ch 24..27: 4-level sharp intensity thermometer
-                dst[24] = ternarize(yc - 32,  16);
-                dst[25] = ternarize(yc - 88,  18);
-                dst[26] = ternarize(yc - 152, 18);
-                dst[27] = ternarize(yc - 208, 16);
-                // Ch 28..31: Multi-scale pooled ink density (3x3 & 5x5)
-                dst[28] = ternarize(m3_y - 40,  16);
-                dst[29] = ternarize(m3_y - 128, 22);
-                dst[30] = ternarize(m5_y - 40,  16);
-                dst[31] = ternarize(m5_y - 128, 22);
-                // Ch 32..35: Multi-scale local contrast & relative intensity
-                dst[32] = ternarize(yc - m3_y, 6);
-                dst[33] = ternarize(yc - m7_y, 12);
-                dst[34] = ternarize(m3_y - m7_y, 8);
-                dst[35] = ternarize(yc - mean_Y, 18);
-                // Ch 36..39: 4-direction 1px thin NMS contours (0, 90, +45, -45)
+                // GRAYSCALE HALF 1 [Ch 24..47]: Ink + Per-Image Foreground Quartiles + Multi-Scale Sobel/Contrast + NMS
+                dst[24] = ternarize(yc - 20,  10);
+                dst[25] = ternarize(yc - 72,  16);
+                dst[26] = ternarize(yc - 136, 18);
+                dst[27] = ternarize(yc - 196, 16);
+                dst[28] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fg_q25, 10);
+                dst[29] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fg_q50, 10);
+                dst[30] = (yc <= 8) ? int8_t{-1} : ternarize(yc - fg_q75, 10);
+                dst[31] = ternarize(s5_y - 64 * a5, 20 * a5);
+                dst[32] = ternarize(yc * a3 - s3_y, 6 * a3);
+                dst[33] = ternarize(yc * a7 - s7_y, 12 * a7);
+                dst[34] = ternarize(s3_y * a7 - s7_y * a3, 8 * a3 * a7);
+                dst[35] = ternarize(yc - mean_Y, 16);
                 for (int d = 0; d < 4; ++d) {
                     if (!is_thin) dst[36 + d] = 0;
                     else if (db == d) dst[36 + d] = 1;
                     else if (db == opp_dir[d]) dst[36 + d] = -1;
                     else dst[36 + d] = 0;
                 }
-                // Ch 40..43: Signed gradients & gradient energy density
+                int ym2 = clamp_i(y - 2, 0, H - 1), yp2 = clamp_i(y + 2, 0, H - 1);
+                int xm2 = clamp_i(x - 2, 0, W - 1), xp2 = clamp_i(x + 2, 0, W - 1);
+                int g5x = (sc.Y[ym * W + xp2] + sc.Y[y * W + xp2] + sc.Y[yp * W + xp2]) -
+                          (sc.Y[ym * W + xm2] + sc.Y[y * W + xm2] + sc.Y[yp * W + xm2]);
+                int g5y = (sc.Y[yp2 * W + xm] + sc.Y[yp2 * W + x] + sc.Y[yp2 * W + xp]) -
+                          (sc.Y[ym2 * W + xm] + sc.Y[ym2 * W + x] + sc.Y[ym2 * W + xp]);
                 dst[40] = ternarize(gx_y, 16);
                 dst[41] = ternarize(gy_y, 16);
-                dst[42] = ternarize(tot4_norm - 2200, 900);
-                dst[43] = ternarize(tot8_norm - 9000, 3500);
-                // Ch 44..47: Second-derivative ridge/blob & local texture roughness
+                dst[42] = ternarize(g5x, 36);
+                dst[43] = ternarize(g5y, 36);
                 int d2x = y_ml + y_mr - 2 * yc;
                 int d2y = y_tc + y_bc - 2 * yc;
                 dst[44] = ternarize(lap, 14);
                 dst[45] = ternarize(d2x, 12);
                 dst[46] = ternarize(d2y, 12);
-                dst[47] = ternarize(rough - 120, 40);
+                dst[47] = ternarize(rough - 110, 36);
             } else {
                 // COLOR RGB: Complete Half 0 [Ch 24..31] (Shape/Contour/Energy)
                 for (int d = 0; d < 4; ++d) {
@@ -339,42 +367,42 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
                     else dst[24 + d] = 0;
                 }
                 dst[28] = ternarize(lap, 12);
-                dst[29] = ternarize(m3_y - m7_y, 5);
-                dst[30] = ternarize(tot4_norm - 2200, 900);
+                dst[29] = ternarize(s3_y * a7 - s7_y * a3, 5 * a3 * a7);
+                dst[30] = ternarize(tot4_x16 - 2200 * a4, 900 * a4);
                 dst[31] = ternarize(rough - 100, 36);
 
-                // COLOR RGB HALF 1 [Ch 32..63]: Shift-Invariant Cell-Pooled + Sharp Color/Luminance!
-                int p4_rg = sc.ii_RG.box_sum(y - 2, x - 2, y + 1, x + 1, a4) / a4;
-                int p4_by = sc.ii_BY.box_sum(y - 2, x - 2, y + 1, x + 1, a4) / a4;
-                int p4_gm = sc.ii_GM.box_sum(y - 2, x - 2, y + 1, x + 1, a4) / a4;
-                int p4_y  = sc.ii_Y.box_sum(y - 2, x - 2, y + 1, x + 1, a4)  / a4;
-                int p4_s  = sc.ii_SAT.box_sum(y - 2, x - 2, y + 1, x + 1, a4) / a4;
+                // COLOR RGB HALF 1 [Ch 32..63]: Shift-Invariant Cell-Pooled + Sharp Color/Luminance (ZERO divisions!)
+                int s4_rg = sc.ii_RG.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                int s4_by = sc.ii_BY.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                int s4_gm = sc.ii_GM.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                int s4_y  = sc.ii_Y.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
+                int s4_s  = sc.ii_SAT.box_sum(y - 2, x - 2, y + 1, x + 1, a4);
 
-                int p8_rg = sc.ii_RG.box_sum(y - 4, x - 4, y + 3, x + 3, a8) / a8;
-                int p8_by = sc.ii_BY.box_sum(y - 4, x - 4, y + 3, x + 3, a8) / a8;
-                int p8_gm = sc.ii_GM.box_sum(y - 4, x - 4, y + 3, x + 3, a8) / a8;
-                int p8_y  = sc.ii_Y.box_sum(y - 4, x - 4, y + 3, x + 3, a8)  / a8;
-                int p8_s  = sc.ii_SAT.box_sum(y - 4, x - 4, y + 3, x + 3, a8) / a8;
+                int s8_rg = sc.ii_RG.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                int s8_by = sc.ii_BY.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                int s8_gm = sc.ii_GM.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                int s8_y  = sc.ii_Y.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
+                int s8_s  = sc.ii_SAT.box_sum(y - 4, x - 4, y + 3, x + 3, a8);
 
                 // Ch 32..39: 4x4 shift-invariant pooled color opponents, luminance & saturation
-                dst[32] = ternarize(p4_rg, 12);
-                dst[33] = ternarize(p4_rg, 36);
-                dst[34] = ternarize(p4_by, 20);
-                dst[35] = ternarize(p4_by, 56);
-                dst[36] = ternarize(p4_gm, 18);
-                dst[37] = ternarize(p4_y - 128, 22);
-                dst[38] = ternarize(p4_y - mean_Y, 16);
-                dst[39] = ternarize(p4_s - 44, 16);
+                dst[32] = ternarize(s4_rg, 12 * a4);
+                dst[33] = ternarize(s4_rg, 36 * a4);
+                dst[34] = ternarize(s4_by, 20 * a4);
+                dst[35] = ternarize(s4_by, 56 * a4);
+                dst[36] = ternarize(s4_gm, 18 * a4);
+                dst[37] = ternarize(s4_y - 128 * a4, 22 * a4);
+                dst[38] = ternarize(s4_y - mean_Y * a4, 16 * a4);
+                dst[39] = ternarize(s4_s - 44 * a4, 16 * a4);
 
                 // Ch 40..47: 8x8 coarse pooled color opponents, luminance & saturation
-                dst[40] = ternarize(p8_rg, 10);
-                dst[41] = ternarize(p8_rg, 30);
-                dst[42] = ternarize(p8_by, 18);
-                dst[43] = ternarize(p8_by, 48);
-                dst[44] = ternarize(p8_gm, 16);
-                dst[45] = ternarize(p8_y - 128, 22);
-                dst[46] = ternarize(p8_y - mean_Y, 14);
-                dst[47] = ternarize(p8_s - 44, 16);
+                dst[40] = ternarize(s8_rg, 10 * a8);
+                dst[41] = ternarize(s8_rg, 30 * a8);
+                dst[42] = ternarize(s8_by, 18 * a8);
+                dst[43] = ternarize(s8_by, 48 * a8);
+                dst[44] = ternarize(s8_gm, 16 * a8);
+                dst[45] = ternarize(s8_y - 128 * a8, 22 * a8);
+                dst[46] = ternarize(s8_y - mean_Y * a8, 14 * a8);
+                dst[47] = ternarize(s8_s - 44 * a8, 16 * a8);
 
                 // Ch 48..53: Multi-level sharp RGB thermometers
                 int r = sc.R[idx], g = sc.G[idx], b = sc.B[idx];
@@ -391,11 +419,11 @@ inline void encode_vision_universal(const Image& img, TernaryMap& out, VisionScr
                 dst[56] = ternarize(b - mean_B, 18);
 
                 // Ch 57..61: Local center-surround contrast (luminance + chromatic)
-                dst[57] = ternarize(yc - m3_y, 5);
-                dst[58] = ternarize(yc - m5_y, 9);
-                dst[59] = ternarize(sc.RG[idx] - p4_rg, 8);
-                dst[60] = ternarize(sc.BY[idx] - p4_by, 14);
-                dst[61] = ternarize(sc.GM[idx] - p4_gm, 12);
+                dst[57] = ternarize(yc * a3 - s3_y, 5 * a3);
+                dst[58] = ternarize(yc * a5 - s5_y, 9 * a5);
+                dst[59] = ternarize(sc.RG[idx] * a4 - s4_rg, 8 * a4);
+                dst[60] = ternarize(sc.BY[idx] * a4 - s4_by, 14 * a4);
+                dst[61] = ternarize(sc.GM[idx] * a4 - s4_gm, 12 * a4);
 
                 // Ch 62..63: Chromatic gradient strength & sharp saturation
                 int drg_x = sc.RG[y * W + xp] - sc.RG[y * W + xm];

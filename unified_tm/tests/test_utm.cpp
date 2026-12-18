@@ -32,10 +32,10 @@ static void test_kleene_zero_noop_and_subspace() {
         bank.feedback_type1_avx2(0, 1, z_one.data(), rng);
         bank.feedback_type1_avx2(1, 1, z_one.data(), rng);
     }
-    assert(!bank.clause_lits[0].empty());
-    assert(!bank.clause_lits[1].empty());
-    for (uint32_t c : bank.clause_lits[0]) assert((c >> 1) < 32);
-    for (uint32_t c : bank.clause_lits[1]) assert((c >> 1) >= 32 && (c >> 1) < 64);
+    assert(bank.inc_count[0] > 0);
+    assert(bank.inc_count[1] > 0);
+    for (int i = 0; i < bank.inc_count[0]; ++i) assert((bank.clause_lits_ptr(0)[i] >> 1) < 32);
+    for (int i = 0; i < bank.inc_count[1]; ++i) assert((bank.clause_lits_ptr(1)[i] >> 1) >= 32 && (bank.clause_lits_ptr(1)[i] >> 1) < 64);
     std::cout << "[PASS] test_kleene_zero_noop_and_subspace\n";
 }
 
@@ -70,7 +70,94 @@ static void test_vision_gray_and_rgb_and_affine() {
     assert(pred >= 0 && pred < 100);
     FastRNG rng(99);
     vm.backward_and_update(5, ws, rng);
-    std::cout << "[PASS] test_vision_gray_and_rgb_and_affine (incl. 100-class forward/backward)\n";
+
+    // Verify 200-class 64x64x3 (Tiny-ImageNet auto extra_down) + SWA snapshot!
+    Image img64{64, 64, 3, 17, std::vector<uint8_t>(3 * 64 * 64, 80)};
+    for (int y = 12; y < 52; ++y)
+        for (int x = 12; x < 52; ++x)
+            img64.at(1, y, x) = 220;
+    VisionConfig vc64;
+    vc64.H = 64; vc64.W = 64; vc64.C = 3; vc64.num_classes = 200;
+    vc64.hires_clauses = 400; vc64.mid_clauses = 400; vc64.coarse_clauses = 400;
+    vc64.wide_clauses = 400; vc64.pyr_clauses = 400;
+    UnifiedVisionTM vm64;
+    vm64.init(vc64);
+    assert(vm64.extra_down == true);
+    UnifiedVisionTM::Workspace ws64;
+    int p64 = vm64.forward(img64, ws64, 777ULL, false, 8, 888ULL);
+    assert(p64 >= 0 && p64 < 200);
+    vm64.backward_and_update(17, ws64, rng);
+    vm64.accumulate_swa();
+    vm64.prepare_swa_weights();
+    int p64_swa = vm64.forward(img64, ws64, 0ULL, true);
+    assert(p64_swa >= 0 && p64_swa < 200);
+    std::cout << "[PASS] test_vision_gray_and_rgb_and_affine (incl. 100-cls & 200-cls 64x64)\n";
+}
+
+static void test_avx2_plane_bit_exact_geom(int H, int W, int C, int stride, int dil, uint64_t seed) {
+    FastRNG rng(seed);
+    TernaryMap m;
+    m.resize(H, W, C);
+    for (size_t i = 0; i < m.data.size(); ++i) {
+        m.data[i] = static_cast<int8_t>(static_cast<int>(rng.bounded(3)) - 1);
+    }
+    ConvPatchHeadTM head;
+    head.init(10, 64, H, W, C, 3, stride, rng, 2000, 128, 64, 40, 1, 2, 4, 6, 8, 0, 0, 75, true, dil);
+    for (int k = 0; k < 64; ++k) {
+        int nlit = (k == 0) ? 0 : (1 + static_cast<int>(rng.bounded(40)));
+        int off = head.bank.sub_off[k];
+        int len = head.bank.sub_len[k];
+        for (int i = 0; i < nlit; ++i) {
+            int j = static_cast<int>(rng.bounded(static_cast<uint32_t>(len)));
+            int8_t s = (rng.next_u32() & 1U) ? int8_t{20} : int8_t{-20};
+            head.bank.set_state_local(k, j, s);
+        }
+        (void)off;
+    }
+
+    ChannelPlane plane;
+    if (stride == 1) plane.build_stride1(m);
+    else plane.build_stride2(m);
+    ConvPatchHeadTM::ForwardCache fc;
+    head.forward(m, plane, fc, 0ULL, false);
+
+    std::vector<int8_t> patch(head.D_total);
+    for (int k = 0; k < 64; ++k) {
+        const uint8_t* q_avx = fc.clause_quad.data() + static_cast<size_t>(k) * 12;
+        if (head.bank.inc_count[k] == 0) {
+            for (int q = 0; q < 12; ++q) assert(q_avx[q] == 1);
+            continue;
+        }
+        int cnt_ref = 0, qsum[12] = {};
+        for (int oy = 0; oy < head.oH; ++oy) {
+            for (int ox = 0; ox < head.oW; ++ox) {
+                int g = (stride == 1) ? (oy * head.sW + (head.sx + ox)) : (oy * head.sW + ox);
+                extract_halfmajor_patch_i8(m, 3, dil, head.sy + oy * stride, head.sx + ox * stride,
+                                           oy, ox, head.oH, head.oW, patch.data());
+                uint8_t gr = head.bank.eval_clause_vec_graded(k, patch.data(), 4);
+                if (gr > 0) {
+                    ++cnt_ref;
+                    uint16_t qm = head.grid_quad_mask[g];
+                    for (int q = 0; q < 11; ++q) if (qm & (1U << q)) qsum[q] += gr;
+                    qsum[11] += gr;
+                }
+            }
+        }
+        assert((cnt_ref > 0) == (fc.clause_fired[k] != 0));
+        if (cnt_ref > 0) {
+            for (int q = 0; q < 11; ++q) assert(q_avx[q] == static_cast<uint8_t>(std::min(6, qsum[q])));
+            assert(q_avx[11] == static_cast<uint8_t>(std::min(8, qsum[11])));
+        }
+    }
+}
+
+static void test_avx2_early_exit_bit_exact() {
+    test_avx2_plane_bit_exact_geom(32, 32, 64, 2, 1, 2025);
+    test_avx2_plane_bit_exact_geom(28, 28, 48, 2, 1, 2026);
+    test_avx2_plane_bit_exact_geom(16, 16, 64, 1, 1, 2027);
+    test_avx2_plane_bit_exact_geom(16, 16, 64, 1, 2, 2028);
+    test_avx2_plane_bit_exact_geom(8,   8, 64, 1, 2, 2029);
+    std::cout << "[PASS] test_avx2_early_exit_bit_exact (all 5 stride/dil geometries bit-exact!)\n";
 }
 
 static void test_sparse_fuzzy_tm_noisy_synthetic() {
@@ -118,6 +205,7 @@ static void test_sparse_fuzzy_tm_noisy_synthetic() {
 int main() {
     test_kleene_zero_noop_and_subspace();
     test_vision_gray_and_rgb_and_affine();
+    test_avx2_early_exit_bit_exact();
     test_sparse_fuzzy_tm_noisy_synthetic();
     std::cout << "ALL UNIFIED_TM UNIT TESTS PASSED!\n";
     return 0;

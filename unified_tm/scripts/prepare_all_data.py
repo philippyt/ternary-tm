@@ -307,6 +307,35 @@ def prepare_amazon_sales(noise_ratio=0.20):
     )
 
 
+def prepare_tiny_imagenet():
+    out_tr = os.path.join(DATA, "tiny_imagenet", "train.utmi")
+    out_te = os.path.join(DATA, "tiny_imagenet", "test.utmi")
+    if os.path.exists(out_tr) and os.path.exists(out_te):
+        print("[OK] tiny_imagenet already prepared.")
+        return
+    print("[PREP] tiny_imagenet (zh-plus/tiny-imagenet: 100k train / 10k val, 64x64x3, 200 ImageNet-1k classes)...")
+    from datasets import load_dataset
+    ds = load_dataset("zh-plus/tiny-imagenet")
+    def convert_split(split_ds):
+        n = len(split_ds)
+        xs = np.empty((n, 64, 64, 3), dtype=np.uint8)
+        ys = np.empty(n, dtype=np.uint8)
+        for i, ex in enumerate(split_ds):
+            img = ex["image"]
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            xs[i] = np.asarray(img, dtype=np.uint8)
+            ys[i] = int(ex["label"])
+        return xs, ys
+    xtr, ytr = convert_split(ds["train"])
+    xte, yte = convert_split(ds["valid"])
+    # Deterministically shuffle train so any --val-split is cleanly class-balanced!
+    perm = np.random.RandomState(42).permutation(len(ytr))
+    xtr, ytr = xtr[perm], ytr[perm]
+    write_utm_img_bin(out_tr, xtr, ytr, 200)
+    write_utm_img_bin(out_te, xte, yte, 200)
+
+
 if __name__ == "__main__":
     prepare_idx_dataset("mnist", "https://storage.googleapis.com/cvdf-datasets/mnist/")
     prepare_idx_dataset("kmnist", "http://codh.rois.ac.jp/kmnist/dataset/kmnist/")
@@ -315,4 +344,5 @@ if __name__ == "__main__":
     prepare_cifar100()
     prepare_imdb(max_features=65535)
     prepare_amazon_sales(noise_ratio=0.20)
-    print("ALL 7 DATASETS PREPARED SUCCESSFULLY!")
+    prepare_tiny_imagenet()
+    print("ALL 8 DATASETS PREPARED SUCCESSFULLY!")

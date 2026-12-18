@@ -1,3 +1,6 @@
+param(
+    [switch]$Avx512
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $build = Join-Path $root "build"
@@ -9,8 +12,9 @@ $srcTest = Join-Path $root "tests\test_utm.cpp"
 $exeMain = Join-Path $build "utm.exe"
 $exeTest = Join-Path $build "test_utm.exe"
 $incDir  = Join-Path $root "src"
+$archFlag = if ($Avx512) { "/arch:AVX512" } else { "/arch:AVX2" }
 
-$cmd = "`"$vcvars`" >nul && cl /nologo /O2 /Oi /Ot /arch:AVX2 /std:c++17 /EHsc /openmp /W3 /I`"$incDir`" `"$srcMain`" /Fe:`"$exeMain`" /Fo:`"$build\main.obj`" && cl /nologo /O2 /arch:AVX2 /std:c++17 /EHsc /openmp /W3 /I`"$incDir`" `"$srcTest`" /Fe:`"$exeTest`" /Fo:`"$build\test_utm.obj`""
+$cmd = "`"$vcvars`" >nul && cl /nologo /O2 /Oi /Ot /GL $archFlag /std:c++17 /EHsc /openmp:llvm /W3 /I`"$incDir`" `"$srcMain`" /Fe:`"$exeMain`" /Fo:`"$build\main.obj`" /link /LTCG && cl /nologo /O2 $archFlag /std:c++17 /EHsc /openmp:llvm /W3 /I`"$incDir`" `"$srcTest`" /Fe:`"$exeTest`" /Fo:`"$build\test_utm.obj`""
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Write-Host "Built $exeMain and $exeTest successfully."
+Write-Host "Built $exeMain and $exeTest ($archFlag) successfully."

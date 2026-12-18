@@ -48,6 +48,7 @@ struct UnifiedVisionTM {
     FlatPyrHeadTM   pyr_head;
 
     bool has_hires = false, has_mid = false, has_coarse = false, has_wide = false, has_pyr = false;
+    bool extra_down = false; // Automatically pool 64x64 -> 32x32 before multi-scale heads!
 
     std::vector<int32_t> joint_bias;
     std::vector<int64_t> joint_bias_acc;
@@ -58,7 +59,9 @@ struct UnifiedVisionTM {
         l0_C = universal_vision_channels(cfg.C);
         FastRNG rng(cfg.seed);
 
-        const int h1 = cfg.H, w1 = cfg.W;
+        extra_down = (cfg.H > 40 || cfg.W > 40);
+        const int h1 = extra_down ? std::max(1, cfg.H / 2) : cfg.H;
+        const int w1 = extra_down ? std::max(1, cfg.W / 2) : cfg.W;
         const int h2 = std::max(1, h1 / 2), w2 = std::max(1, w1 / 2);
         const int h4 = std::max(1, h2 / 2), w4 = std::max(1, w2 / 2);
 
@@ -69,11 +72,11 @@ struct UnifiedVisionTM {
         has_pyr    = (cfg.pyr_clauses > 0);
 
         if (has_hires) {
-            // 3x3 dilated-2 (= 5x5 sharp full-res field at 1/3rd the RAM!)
+            // 3x3 dense stride-2 on full HxW (sharp un-aliased 1px strokes & edges!)
             hires_head.init(cfg.num_classes, cfg.hires_clauses, h1, w1, l0_C, 3, 2, rng,
                             cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                             cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
+                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
         }
         if (has_mid) {
             // 3x3 stride 1 on H/2 x W/2 (fine-to-mid parts)
@@ -83,7 +86,7 @@ struct UnifiedVisionTM {
                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
         }
         if (has_coarse) {
-            // 3x3 dilated-2 on H/2 x W/2 (= 10x10 full-image field WITHOUT double-pooling blur, 2.8x smaller RAM than 5x5!)
+            // 3x3 dilated-2 on H/2 x W/2 (= 10x10 full-image field WITHOUT double-pooling blur!)
             coarse_head.init(cfg.num_classes, cfg.coarse_clauses, h2, w2, l0_C, 3, 1, rng,
                              cfg.T_margin, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
@@ -97,9 +100,10 @@ struct UnifiedVisionTM {
                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
         }
         if (has_pyr) {
-            pyr_head.init(cfg.num_classes, cfg.pyr_clauses, l0_C, rng,
-                          cfg.T_margin, 128, cfg.spec_den, std::min(56, cfg.max_inc + 8), 1, 3,
-                          cfg.grade_cap, cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
+            // Whole-Image Holistic Grid Head (H/4xW/4 + 4x4 + 2x2 + 1x1, high-L Fuzzy-Kleene!)
+            pyr_head.init(cfg.num_classes, cfg.pyr_clauses, h4, w4, l0_C, rng,
+                          cfg.T_margin, 128, cfg.spec_den, 128, 1, 4, 16,
+                          cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
         }
 
         joint_bias.assign(cfg.num_classes, 0);
@@ -115,6 +119,14 @@ struct UnifiedVisionTM {
         if (has_pyr)    pyr_head.accumulate_swa();
         for (int y = 0; y < cfg.num_classes; ++y) joint_bias_acc[y] += joint_bias[y];
         ++joint_swa_count;
+    }
+
+    void prepare_swa_weights() {
+        if (has_hires)  hires_head.prepare_swa_weights();
+        if (has_mid)    mid_head.prepare_swa_weights();
+        if (has_coarse) coarse_head.prepare_swa_weights();
+        if (has_wide)   wide_head.prepare_swa_weights();
+        if (has_pyr)    pyr_head.prepare_swa_weights();
     }
 
     void reset_swa() {
@@ -155,7 +167,8 @@ struct UnifiedVisionTM {
 
     struct Workspace {
         VisionScratch vsc;
-        TernaryMap m1, m2, m4;
+        TernaryMap m0, m1, m2, m4;
+        ChannelPlane p1, p2, p4;
         ConvPatchHeadTM::ForwardCache hires_c, mid_c, coarse_c, wide_c;
         FlatPyrHeadTM::ForwardCache pyr_c;
         std::vector<int> scores;
@@ -175,23 +188,41 @@ struct UnifiedVisionTM {
 
     int forward(const Image& img, Workspace& ws, uint64_t sample_seed = 0,
                 bool use_swa = false, int cutout_box = 0, uint64_t cutout_seed = 0) const {
-        encode_vision_universal(img, ws.m1, ws.vsc);
-        if (cutout_box > 0 && cutout_seed != 0) {
-            FastRNG crng(cutout_seed);
-            if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m1, crng, cutout_box);
+        if (extra_down) {
+            encode_vision_universal(img, ws.m0, ws.vsc);
+            if (cutout_box > 0 && cutout_seed != 0) {
+                FastRNG crng(cutout_seed);
+                if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m0, crng, cutout_box);
+            }
+            ternary_pool_2x2(ws.m0, ws.m1, 1);
+        } else {
+            encode_vision_universal(img, ws.m1, ws.vsc);
+            if (cutout_box > 0 && cutout_seed != 0) {
+                FastRNG crng(cutout_seed);
+                if (crng.next_u32() & 1U) apply_kleene_cutout(ws.m1, crng, cutout_box);
+            }
         }
         const bool is_tr = (sample_seed != 0);
-        if (has_hires) hires_head.forward(ws.m1, ws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL) : 0ULL, use_swa);
+        if (has_hires) {
+            ws.p1.build_stride2(ws.m1);
+            hires_head.forward(ws.m1, ws.p1, ws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL) : 0ULL, use_swa);
+        }
 
         if (has_mid || has_coarse || has_wide || has_pyr) {
             ternary_pool_2x2(ws.m1, ws.m2, 1);
-            if (has_mid)    mid_head.forward(ws.m2, ws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL) : 0ULL, use_swa);
-            if (has_coarse) coarse_head.forward(ws.m2, ws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL) : 0ULL, use_swa);
+            if (has_mid || has_coarse) {
+                ws.p2.build_stride1(ws.m2);
+                if (has_mid)    mid_head.forward(ws.m2, ws.p2, ws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL) : 0ULL, use_swa);
+                if (has_coarse) coarse_head.forward(ws.m2, ws.p2, ws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL) : 0ULL, use_swa);
+            }
         }
         if (has_wide || has_pyr) {
             ternary_pool_2x2(ws.m2, ws.m4, 1);
-            if (has_wide) wide_head.forward(ws.m4, ws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL) : 0ULL, use_swa);
-            if (has_pyr)  pyr_head.forward(ws.m4, ws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL) : 0ULL, use_swa);
+            if (has_wide) {
+                ws.p4.build_stride1(ws.m4);
+                wide_head.forward(ws.m4, ws.p4, ws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL) : 0ULL, use_swa);
+            }
+            if (has_pyr) pyr_head.forward(ws.m4, ws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL) : 0ULL, use_swa);
         }
 
         ws.scores.resize(cfg.num_classes);
@@ -261,49 +292,86 @@ struct UnifiedVisionTM {
         return best_y;
     }
 
-    void backward_and_update(int true_label, const Workspace& ws, FastRNG& rng) {
-        int jt_true = ws.scores[true_label];
-        int hardest_w = (true_label + 1) % cfg.num_classes;
-        int hardest_s = -2000000000;
-        for (int y = 0; y < cfg.num_classes; ++y) {
-            if (y != true_label && ws.scores[y] > hardest_s) {
-                hardest_s = ws.scores[y]; hardest_w = y;
+    // Batch-level 5-head parallel backward: 1 OpenMP fork per batch of bN images (32x fewer barriers!)
+    void backward_batch_and_update(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng) {
+        const int jm = std::max(80, cfg.T_margin / 4);
+        for (int b = 0; b < bN; ++b) {
+            int tl = imgs[b].label;
+            int jt_true = ws_arr[b].scores[tl];
+            int hardest_w = (tl + 1) % cfg.num_classes;
+            int hardest_s = -2000000000;
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                if (y != tl && ws_arr[b].scores[y] > hardest_s) {
+                    hardest_s = ws_arr[b].scores[y]; hardest_w = y;
+                }
+            }
+            if (hardest_s >= jt_true - jm) {
+                int step = (hardest_s >= jt_true) ? 4 : 2;
+                joint_bias[tl]        = std::clamp(joint_bias[tl] + step, -cfg.T_margin * 2, cfg.T_margin * 2);
+                joint_bias[hardest_w] = std::clamp(joint_bias[hardest_w] - step, -cfg.T_margin * 2, cfg.T_margin * 2);
             }
         }
-        int jm = std::max(80, cfg.T_margin / 4);
-        if (hardest_s >= jt_true - jm) {
-            int step = (hardest_s >= jt_true) ? 4 : 2;
-            joint_bias[true_label] = std::clamp(joint_bias[true_label] + step, -cfg.T_margin * 2, cfg.T_margin * 2);
-            joint_bias[hardest_w]  = std::clamp(joint_bias[hardest_w] - step, -cfg.T_margin * 2, cfg.T_margin * 2);
+        uint64_t h_seeds[5];
+        for (int h = 0; h < 5; ++h) h_seeds[h] = rng.next_u64();
+
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(5)
+        for (int h = 0; h < 5; ++h) {
+            FastRNG hrng(h_seeds[h]);
+            for (int b = 0; b < bN; ++b) {
+                int tl = imgs[b].label;
+                if (h == 0 && has_hires)       hires_head.backward_and_update(tl, ws_arr[b].hires_c, hrng);
+                else if (h == 1 && has_mid)    mid_head.backward_and_update(tl, ws_arr[b].mid_c, hrng);
+                else if (h == 2 && has_coarse) coarse_head.backward_and_update(tl, ws_arr[b].coarse_c, hrng);
+                else if (h == 3 && has_wide)   wide_head.backward_and_update(tl, ws_arr[b].wide_c, hrng);
+                else if (h == 4 && has_pyr)    pyr_head.backward_and_update(tl, ws_arr[b].pyr_c, hrng);
+            }
         }
-        if (has_hires)  hires_head.backward_and_update(true_label, ws.hires_c, rng);
-        if (has_mid)    mid_head.backward_and_update(true_label, ws.mid_c, rng);
-        if (has_coarse) coarse_head.backward_and_update(true_label, ws.coarse_c, rng);
-        if (has_wide)   wide_head.backward_and_update(true_label, ws.wide_c, rng);
-        if (has_pyr)    pyr_head.backward_and_update(true_label, ws.pyr_c, rng);
     }
 
-    void backward_joint_refine(int true_label, const Workspace& ws, FastRNG& rng,
-                               int jt_margin, uint32_t p_num, uint32_t p_den, int w_max_lim) {
-        int jt_true = ws.scores[true_label];
-        int hardest_w = (true_label + 1) % cfg.num_classes;
-        int hardest_s = -2000000000;
-        for (int y = 0; y < cfg.num_classes; ++y) {
-            if (y != true_label && ws.scores[y] > hardest_s) {
-                hardest_s = ws.scores[y]; hardest_w = y;
+    void backward_batch_joint_refine(const Image* imgs, const Workspace* ws_arr, int bN, FastRNG& rng,
+                                     int jt_margin, uint32_t p_num, uint32_t p_den, int w_max_lim) {
+        std::vector<int> hw(bN, -1);
+        std::vector<uint32_t> eff_dens(bN, p_den);
+        const int blim = std::max(cfg.T_margin * 4, jt_margin * 2);
+        for (int b = 0; b < bN; ++b) {
+            int tl = imgs[b].label;
+            int jt_true = ws_arr[b].scores[tl];
+            int hardest_w = (tl + 1) % cfg.num_classes;
+            int hardest_s = -2000000000;
+            for (int y = 0; y < cfg.num_classes; ++y) {
+                if (y != tl && ws_arr[b].scores[y] > hardest_s) {
+                    hardest_s = ws_arr[b].scores[y]; hardest_w = y;
+                }
+            }
+            if (hardest_s < jt_true - jt_margin) continue;
+            hw[b] = hardest_w;
+            eff_dens[b] = (hardest_s >= jt_true) ? p_den : (p_den * 2);
+            int bstep = (hardest_s >= jt_true) ? 2 : 1;
+            joint_bias[tl]        = std::clamp(joint_bias[tl] + bstep, -blim, blim);
+            joint_bias[hardest_w] = std::clamp(joint_bias[hardest_w] - bstep, -blim, blim);
+        }
+        uint64_t h_seeds[5];
+        for (int h = 0; h < 5; ++h) h_seeds[h] = rng.next_u64();
+
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(5)
+        for (int h = 0; h < 5; ++h) {
+            FastRNG hrng(h_seeds[h]);
+            for (int b = 0; b < bN; ++b) {
+                if (hw[b] < 0) continue;
+                int tl = imgs[b].label;
+                if (h == 0 && has_hires)       hires_head.update_joint_weights(tl, hw[b], ws_arr[b].hires_c, p_num, eff_dens[b], w_max_lim, hrng);
+                else if (h == 1 && has_mid)    mid_head.update_joint_weights(tl, hw[b], ws_arr[b].mid_c, p_num, eff_dens[b], w_max_lim, hrng);
+                else if (h == 2 && has_coarse) coarse_head.update_joint_weights(tl, hw[b], ws_arr[b].coarse_c, p_num, eff_dens[b], w_max_lim, hrng);
+                else if (h == 3 && has_wide)   wide_head.update_joint_weights(tl, hw[b], ws_arr[b].wide_c, p_num, eff_dens[b], w_max_lim, hrng);
+                else if (h == 4 && has_pyr)    pyr_head.update_joint_weights(tl, hw[b], ws_arr[b].pyr_c, p_num, eff_dens[b], w_max_lim, hrng);
             }
         }
-        if (hardest_s < jt_true - jt_margin) return;
-        uint32_t eff_den = (hardest_s >= jt_true) ? p_den : (p_den * 2);
-        int bstep = (hardest_s >= jt_true) ? 2 : 1;
-        int blim = std::max(cfg.T_margin * 4, jt_margin * 2);
-        joint_bias[true_label] = std::clamp(joint_bias[true_label] + bstep, -blim, blim);
-        joint_bias[hardest_w]  = std::clamp(joint_bias[hardest_w] - bstep, -blim, blim);
-        if (has_hires)  hires_head.update_joint_weights(true_label, hardest_w, ws.hires_c, p_num, eff_den, w_max_lim, rng);
-        if (has_mid)    mid_head.update_joint_weights(true_label, hardest_w, ws.mid_c, p_num, eff_den, w_max_lim, rng);
-        if (has_coarse) coarse_head.update_joint_weights(true_label, hardest_w, ws.coarse_c, p_num, eff_den, w_max_lim, rng);
-        if (has_wide)   wide_head.update_joint_weights(true_label, hardest_w, ws.wide_c, p_num, eff_den, w_max_lim, rng);
-        if (has_pyr)    pyr_head.update_joint_weights(true_label, hardest_w, ws.pyr_c, p_num, eff_den, w_max_lim, rng);
+    }
+
+    // Single-sample convenience wrapper (used by unit tests)
+    void backward_and_update(int true_label, const Workspace& ws, FastRNG& rng) {
+        Image dummy; dummy.label = true_label;
+        backward_batch_and_update(&dummy, &ws, 1, rng);
     }
 
     int total_clauses() const {

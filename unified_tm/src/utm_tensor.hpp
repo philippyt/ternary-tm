@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <immintrin.h>
 #include <vector>
 #include "utm_rng.hpp"
 
@@ -52,12 +53,15 @@ struct TernaryMap {
     }
 };
 
-// Pure-integer 2x2 ternary majority pooling (exact Kleene-preserving!)
+// Pure-integer AVX2 2x2 ternary majority pooling (exact Kleene-preserving!)
 inline void ternary_pool_2x2(const TernaryMap& in, TernaryMap& out, int thresh = 1) {
     const int oH = std::max(1, in.H / 2);
     const int oW = std::max(1, in.W / 2);
     const int C = in.C;
     out.resize(oH, oW, C);
+    const __m256i v_pos_th = _mm256_set1_epi8(static_cast<char>(thresh - 1));
+    const __m256i v_neg_th = _mm256_set1_epi8(static_cast<char>(1 - thresh));
+    const __m256i v_one    = _mm256_set1_epi8(1);
     for (int y = 0; y < oH; ++y) {
         int y0 = y * 2;
         int y1 = std::min(in.H - 1, y0 + 1);
@@ -69,7 +73,18 @@ inline void ternary_pool_2x2(const TernaryMap& in, TernaryMap& out, int thresh =
             const int8_t* p10 = in.pixel_ptr(y1, x0);
             const int8_t* p11 = in.pixel_ptr(y1, x1);
             int8_t* dst = out.pixel_ptr(y, x);
-            for (int c = 0; c < C; ++c) {
+            int c = 0;
+            for (; c + 32 <= C; c += 32) {
+                __m256i s = _mm256_add_epi8(
+                    _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p00 + c)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p01 + c))),
+                    _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p10 + c)),
+                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p11 + c))));
+                __m256i gt = _mm256_and_si256(_mm256_cmpgt_epi8(s, v_pos_th), v_one);
+                __m256i lt = _mm256_and_si256(_mm256_cmpgt_epi8(v_neg_th, s), v_one);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), _mm256_sub_epi8(gt, lt));
+            }
+            for (; c < C; ++c) {
                 int s = static_cast<int>(p00[c]) + p01[c] + p10[c] + p11[c];
                 dst[c] = (s >= thresh) ? 1 : ((s <= -thresh) ? -1 : 0);
             }

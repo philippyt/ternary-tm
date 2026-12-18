@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <istream>
 #include <ostream>
@@ -11,12 +12,7 @@
 
 namespace utm {
 
-// Channel-Half-Major AVX2 LUT Builder:
-//   Patch vector layout [0 .. D_total):
-//     [0 .. H_dim)              = Half 0 channels [0 .. C/2) across K_patch x K_patch
-//     [H_dim .. H_dim + 6)      = 6 spatial location tags (shared by Half 0, Half 1, and Joint!)
-//     [H_dim + 6 .. 2*H_dim + 6)= Half 1 channels [C/2 .. C) across K_patch x K_patch
-//   This makes Shape-Only, Tone/Color-Only, and Joint subspaces ALL 100% AVX2-contiguous!
+// Spatial location tags shared by Half 0, Half 1, and Joint subspaces
 inline void compute_loc_tags(int oy, int ox, int oH, int oW, int8_t loc[6]) {
     loc[0] = (oy * 3 < oH) ? -1 : ((oy * 3 >= 2 * oH) ? 1 : 0);
     loc[1] = (oy * 2 < oH) ? -1 : 1;
@@ -28,77 +24,91 @@ inline void compute_loc_tags(int oy, int ox, int oH, int oW, int8_t loc[6]) {
     loc[5] = (loc[1] == loc[3]) ? 1 : -1;
 }
 
-inline void build_halfmajor_avx2_lut(const TernaryMap& in_map,
-                                     int K_patch, int stride, int dilation,
-                                     int start_y, int start_x,
-                                     int oH, int oW,
-                                     std::vector<int8_t>& lut_out,
-                                     int& stride32_out) {
-    const int n_pos = oH * oW;
-    const int C = in_map.C;
-    const int C_half = C / 2;
-    const int H_dim = K_patch * K_patch * C_half;
-    const int D_total = 2 * H_dim + 6;
-    stride32_out = (n_pos + 31) & ~31;
-    lut_out.assign(static_cast<size_t>(2 * D_total) * stride32_out, 0);
+// Zero-Copy L1-Resident Padded Channel Plane for stride=1 or stride=2 convolutions:
+//   - Transposes TernaryMap [H, W, C] ONCE into [n_par * 2 * C, plane_stride] with {-2, 0, +1} LUT values.
+//   - For stride=1 (n_par=1): mid_head (dil=1) & coarse_head (dil=2) SHARE the exact same ~45 KB L1 plane!
+//   - For stride=2 (n_par=4): de-interleaves m1 into 4 parity sub-planes (reading each pixel 1x instead of 9x!).
+//   - Anti-aliasing stride `((...) & ~31) | 32` avoids power-of-2 L1D cache-set conflicts!
+struct ChannelPlane {
+    int H = 0, W = 0, C = 0;
+    int sH = 0, sW = 0, G = 0;
+    int stride_mode = 1; // 1 or 2
+    int pad_before = 0;
+    int plane_stride = 0;
+    std::vector<int8_t> data; // [n_par * 2 * C * plane_stride]
 
-    const int half_k = K_patch / 2;
-    for (int oy = 0; oy < oH; ++oy) {
-        int cy = start_y + oy * stride;
-        for (int ox = 0; ox < oW; ++ox) {
-            int cx = start_x + ox * stride;
-            int p = oy * oW + ox;
-            int pix_idx = 0;
-            for (int dy = -half_k; dy <= half_k; ++dy) {
-                int y = cy + dy * dilation;
-                if (y < 0 || y >= in_map.H) {
-                    pix_idx += K_patch;
-                    continue;
-                }
-                for (int dx = -half_k; dx <= half_k; ++dx) {
-                    int x = cx + dx * dilation;
-                    if (x >= 0 && x < in_map.W) {
-                        const int8_t* src = in_map.pixel_ptr(y, x);
-                        const int base0 = pix_idx * C_half;
-                        const int base1 = H_dim + 6 + pix_idx * C_half;
-                        for (int c = 0; c < C_half; ++c) {
-                            int8_t v0 = src[c];
-                            if (v0 > 0) {
-                                lut_out[static_cast<size_t>((base0 + c) << 1) * stride32_out + p] = 1;
-                                lut_out[static_cast<size_t>(((base0 + c) << 1) | 1) * stride32_out + p] = -2;
-                            } else if (v0 < 0) {
-                                lut_out[static_cast<size_t>((base0 + c) << 1) * stride32_out + p] = -2;
-                                lut_out[static_cast<size_t>(((base0 + c) << 1) | 1) * stride32_out + p] = 1;
-                            }
-                            int8_t v1 = src[C_half + c];
-                            if (v1 > 0) {
-                                lut_out[static_cast<size_t>((base1 + c) << 1) * stride32_out + p] = 1;
-                                lut_out[static_cast<size_t>(((base1 + c) << 1) | 1) * stride32_out + p] = -2;
-                            } else if (v1 < 0) {
-                                lut_out[static_cast<size_t>((base1 + c) << 1) * stride32_out + p] = -2;
-                                lut_out[static_cast<size_t>(((base1 + c) << 1) | 1) * stride32_out + p] = 1;
-                            }
+    inline void build_stride1(const TernaryMap& m) {
+        H = m.H; W = m.W; C = m.C;
+        sH = H; sW = W; G = H * W;
+        stride_mode = 1;
+        pad_before = 2 * W;
+        const int pad_after = 2 * W + 64;
+        plane_stride = ((pad_before + G + pad_after + 63) & ~63) | 64;
+        const size_t total = static_cast<size_t>(2 * C) * plane_stride;
+        if (data.size() != total) data.assign(total, 0);
+
+        int8_t* base = data.data();
+        const int n_ch = C;
+        const int ps = plane_stride;
+        const int pb = pad_before;
+        const int8_t* mdata = m.data.data();
+        // Channel-outer loop writes contiguous cache lines sequentially into each channel plane!
+        for (int c = 0; c < n_ch; ++c) {
+            int8_t* dp = base + static_cast<size_t>(c << 1) * ps + pb;
+            int8_t* dn = dp + ps;
+            const int8_t* src = mdata + c;
+            for (int p = 0; p < G; ++p) {
+                int8_t v = src[static_cast<size_t>(p) * n_ch];
+                dp[p] = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
+                dn[p] = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
+            }
+        }
+    }
+
+    inline void build_stride2(const TernaryMap& m) {
+        H = m.H; W = m.W; C = m.C;
+        sH = (H + 1) / 2;
+        sW = (W + 1) / 2;
+        G = sH * sW;
+        stride_mode = 2;
+        pad_before = sW;
+        const int pad_after = sW + 64;
+        plane_stride = ((pad_before + G + pad_after + 63) & ~63) | 64;
+        const size_t par_sz = static_cast<size_t>(2 * C) * plane_stride;
+        const size_t total = 4 * par_sz;
+        if (data.size() != total) data.assign(total, 0);
+
+        const int n_ch = C;
+        const int ps = plane_stride;
+        const int pb = pad_before;
+        const int8_t* mdata = m.data.data();
+        for (int py = 0; py < 2; ++py) {
+            for (int px = 0; px < 2; ++px) {
+                int8_t* pbase = data.data() + static_cast<size_t>((py << 1) | px) * par_sz + pb;
+                for (int c = 0; c < n_ch; ++c) {
+                    int8_t* dp = pbase + static_cast<size_t>(c << 1) * ps;
+                    int8_t* dn = dp + ps;
+                    for (int ry = 0; ry < sH; ++ry) {
+                        int y = (ry << 1) | py;
+                        if (y >= H) break;
+                        const int8_t* row = mdata + (static_cast<size_t>(y) * W) * n_ch + c;
+                        int8_t* drp = dp + ry * sW;
+                        int8_t* drn = dn + ry * sW;
+                        for (int rx = 0; rx < sW; ++rx) {
+                            int x = (rx << 1) | px;
+                            if (x >= W) break;
+                            int8_t v = row[static_cast<size_t>(x) * n_ch];
+                            drp[rx] = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
+                            drn[rx] = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
                         }
                     }
-                    ++pix_idx;
-                }
-            }
-            int8_t loc[6];
-            compute_loc_tags(oy, ox, oH, oW, loc);
-            for (int t = 0; t < 6; ++t) {
-                int f = H_dim + t;
-                if (loc[t] > 0) {
-                    lut_out[static_cast<size_t>(f << 1) * stride32_out + p] = 1;
-                    lut_out[static_cast<size_t>((f << 1) | 1) * stride32_out + p] = -2;
-                } else if (loc[t] < 0) {
-                    lut_out[static_cast<size_t>(f << 1) * stride32_out + p] = -2;
-                    lut_out[static_cast<size_t>((f << 1) | 1) * stride32_out + p] = 1;
                 }
             }
         }
     }
-}
+};
 
+// Lazy single-patch extractor used ONLY on the ~1-2% of clauses receiving fired==1 feedback!
 inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch, int dilation,
                                        int cy, int cx, int oy, int ox, int oH, int oW,
                                        int8_t* dst) {
@@ -127,9 +137,7 @@ inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch, in
     for (int t = 0; t < 6; ++t) dst[H_dim + t] = loc[t];
 }
 
-// Unified Multi-Scale Convolutional Patch-TM Head (ANY num_classes: 10 or 100!)
-// Features: Dilated Receptive Fields (dilation=1,2), Internal Subspace Routing (30% Shape /
-//           30% Tone-Color / 40% Joint), 12-Bin Spatial Pyramid, Native Drop-Clause, AVX2 Graded Kleene.
+// Unified Multi-Scale Convolutional Patch-TM Head (ANY num_classes: 10, 100, 200!)
 struct ConvPatchHeadTM {
     static constexpr int Q_BINS = 12; // 4 Quads + 3 Y-strips + 3 X-strips + Center + Global
 
@@ -139,6 +147,9 @@ struct ConvPatchHeadTM {
     int H_in = 0, W_in = 0, C_in = 0;
     int K_patch = 3, stride = 1, dilation = 1;
     int D_total = 0;
+    int sy = 0, sx = 0, oH = 0, oW = 0, n_pos = 0;
+    int sH = 0, sW = 0, G_grid = 0, n_blk = 1;
+    int first_valid_g = 0;
 
     int T_margin = 3000;
     int W_max = 128;
@@ -151,15 +162,25 @@ struct ConvPatchHeadTM {
 
     TernaryClauseBank bank;
     std::vector<int16_t> W;      // [K * Q_BINS * C_PAD]
+    std::vector<int16_t> W_swa;  // Pre-divided SWA snapshot (zero idiv during eval/TTA!)
     std::vector<int32_t> bias;   // [num_classes]
+    std::vector<int32_t> bias_swa;
     std::vector<int32_t> W_acc;
     std::vector<int64_t> bias_acc;
     int swa_count = 0;
+    int cur_w_max = 128;         // Tracks current max |W| to enable 16-wide int16 AVX2 fast-path!
 
     std::vector<int> owner_class;
     std::vector<int8_t> owner_pol;
     std::vector<std::vector<int>> class_clauses;
-    std::vector<uint16_t> pos_quad_mask;
+
+    // Precomputed zero-copy plane addressing (rebuilt ONCE in init()!)
+    uint32_t valid_masks[8] = {};
+    std::vector<uint16_t> grid_quad_mask; // [G_grid]
+    std::vector<int16_t> grid_oy, grid_ox; // [G_grid]
+    int loc_stride = 0;
+    std::vector<int8_t> loc_plane;         // [12 * loc_stride]
+    std::vector<int32_t> lit_off;          // [2 * D_total]: >=0 -> byte offset in ChannelPlane; <0 -> -(idx+1) in loc_plane
 
     void init(int n_cls, int num_clauses, int h_in, int w_in, int c_in,
               int k_patch, int strd, FastRNG& rng,
@@ -169,6 +190,7 @@ struct ConvPatchHeadTM {
               int gr_cap = 4, int q_cap = 6, int g_cap = 8,
               uint32_t d_num = 1, uint32_t d_den = 4, int nh_pct = 75,
               bool use_subspace_routing = true, int dil = 1) {
+        assert(strd == 1 || strd == 2);
         num_classes = n_cls;
         C_PAD = (n_cls + 15) & ~15;
         K = num_clauses;
@@ -177,7 +199,7 @@ struct ConvPatchHeadTM {
         const int C_half = c_in / 2;
         const int H_dim = k_patch * k_patch * C_half;
         D_total = 2 * H_dim + 6;
-        T_margin = t_margin; W_max = w_max;
+        T_margin = t_margin; W_max = w_max; cur_w_max = w_max;
         grade_cap = std::max(1, gr_cap);
         quad_cap = std::max(1, q_cap);
         global_cap = std::max(1, g_cap);
@@ -188,16 +210,9 @@ struct ConvPatchHeadTM {
         if (use_subspace_routing && C_half > 0) {
             for (int k = 0; k < K; ++k) {
                 int bucket = (k / std::max(1, num_classes)) % 10;
-                if (bucket < 3) {
-                    sub_off[k] = 0;
-                    sub_len[k] = H_dim + 6;
-                } else if (bucket < 6) {
-                    sub_off[k] = H_dim;
-                    sub_len[k] = H_dim + 6;
-                } else {
-                    sub_off[k] = 0;
-                    sub_len[k] = D_total;
-                }
+                if (bucket < 3)      { sub_off[k] = 0;     sub_len[k] = H_dim + 6; }
+                else if (bucket < 6) { sub_off[k] = H_dim; sub_len[k] = H_dim + 6; }
+                else                 { sub_off[k] = 0;     sub_len[k] = D_total; }
             }
         }
         bank.init(K, D_total, rng, s_den, max_inc, abs_num, abs_den, 12, &sub_off, &sub_len);
@@ -224,15 +239,32 @@ struct ConvPatchHeadTM {
             W[(static_cast<size_t>(k) * Q_BINS + (Q_BINS - 1)) * C_PAD + y] = static_cast<int16_t>(pol * 3);
         }
 
+        // Precompute grid geometry, valid bitmasks, 12-bin spatial pyramid masks, and loc_plane!
         const int eff_span = (K_patch - 1) * dilation + 1;
         const int half = eff_span / 2;
-        const int sy = (H_in >= eff_span) ? half : 0;
-        const int sx = (W_in >= eff_span) ? half : 0;
-        const int ey = (H_in >= eff_span) ? (H_in - half) : H_in;
-        const int ex = (W_in >= eff_span) ? (W_in - half) : W_in;
-        int oH = (ey - sy + stride - 1) / stride;
-        int oW = (ex - sx + stride - 1) / stride;
-        pos_quad_mask.assign(static_cast<size_t>(oH) * oW, 0);
+        assert(H_in >= eff_span && W_in >= eff_span);
+        sy = half; sx = half;
+        const int ey = H_in - half;
+        const int ex = W_in - half;
+        oH = (ey - sy + stride - 1) / stride;
+        oW = (ex - sx + stride - 1) / stride;
+        n_pos = oH * oW;
+
+        sH = (stride == 1) ? H_in : ((H_in + 1) / 2);
+        sW = (stride == 1) ? W_in : ((W_in + 1) / 2);
+        // Tight row-cropped grid: starts at row sy (stride=1) or 0 (stride=2), so coarse=6 blks, wide=1 blk!
+        G_grid = oH * sW;
+        n_blk = (G_grid + 31) / 32;
+        assert(n_blk >= 1 && n_blk <= 8);
+
+        for (int b = 0; b < 8; ++b) valid_masks[b] = 0;
+        grid_quad_mask.assign(G_grid, 0);
+        grid_oy.assign(G_grid, 0);
+        grid_ox.assign(G_grid, 0);
+        loc_stride = ((G_grid + 63) & ~63) | 64;
+        loc_plane.assign(static_cast<size_t>(12) * loc_stride, 0);
+        first_valid_g = -1;
+
         for (int oy = 0; oy < oH; ++oy) {
             bool top = (oy * 2 <= oH - 1), bot = (oy * 2 >= oH - 1);
             int y3 = std::min(2, (oy * 3) / std::max(1, oH));
@@ -249,7 +281,65 @@ struct ConvPatchHeadTM {
                 qm |= static_cast<uint16_t>(16U << y3);
                 qm |= static_cast<uint16_t>(128U << x3);
                 if (cy_mid && cx_mid) qm |= 1024U;
-                pos_quad_mask[oy * oW + ox] = qm;
+
+                int g = (stride == 1) ? (oy * sW + (sx + ox)) : (oy * sW + ox);
+                if (first_valid_g < 0) first_valid_g = g;
+                valid_masks[g >> 5] |= (1U << (g & 31));
+                grid_quad_mask[g] = qm;
+                grid_oy[g] = static_cast<int16_t>(oy);
+                grid_ox[g] = static_cast<int16_t>(ox);
+
+                int8_t loc[6];
+                compute_loc_tags(oy, ox, oH, oW, loc);
+                for (int t = 0; t < 6; ++t) {
+                    if (loc[t] > 0) {
+                        loc_plane[static_cast<size_t>(t << 1) * loc_stride + g] = 1;
+                        loc_plane[static_cast<size_t>((t << 1) | 1) * loc_stride + g] = -2;
+                    } else if (loc[t] < 0) {
+                        loc_plane[static_cast<size_t>(t << 1) * loc_stride + g] = -2;
+                        loc_plane[static_cast<size_t>((t << 1) | 1) * loc_stride + g] = 1;
+                    }
+                }
+            }
+        }
+
+        // Precompute exact byte offsets into ChannelPlane (or loc_plane) for every literal [0..2*D_total)!
+        const int G_plane = sH * sW;
+        const int pad_before = (stride == 1) ? (2 * W_in) : sW;
+        const int pad_after  = (stride == 1) ? (2 * W_in + 64) : (sW + 64);
+        const int ps = ((pad_before + G_plane + pad_after + 63) & ~63) | 64;
+        const int par_sz = 2 * C_in * ps;
+        const int half_k = K_patch / 2;
+
+        lit_off.assign(static_cast<size_t>(2 * D_total), 0);
+        for (int f = 0; f < D_total; ++f) {
+            if (f >= H_dim && f < H_dim + 6) {
+                int t = f - H_dim;
+                lit_off[f << 1]       = -(static_cast<int32_t>((t << 1) * loc_stride) + 1);
+                lit_off[(f << 1) | 1] = -(static_cast<int32_t>(((t << 1) | 1) * loc_stride) + 1);
+            } else {
+                int half_idx = (f < H_dim) ? 0 : 1;
+                int local = (half_idx == 0) ? f : (f - H_dim - 6);
+                int pix_idx = local / C_half;
+                int c_in_half = local % C_half;
+                int ch_global = half_idx * C_half + c_in_half;
+                int dy = (pix_idx / K_patch) - half_k;
+                int dx = (pix_idx % K_patch) - half_k;
+
+                int32_t delta = 0;
+                int par_off = 0;
+                if (stride == 1) {
+                    delta = pad_before + (sy + dy * dilation) * sW + (dx * dilation);
+                } else {
+                    int oy_base = sy + dy * dilation;
+                    int ox_base = sx + dx * dilation;
+                    int py = oy_base & 1, ry = oy_base >> 1;
+                    int px = ox_base & 1, rx = ox_base >> 1;
+                    par_off = ((py << 1) | px) * par_sz;
+                    delta = pad_before + ry * sW + rx;
+                }
+                lit_off[f << 1]       = par_off + (ch_global << 1) * ps + delta;
+                lit_off[(f << 1) | 1] = par_off + ((ch_global << 1) | 1) * ps + delta;
             }
         }
     }
@@ -260,63 +350,73 @@ struct ConvPatchHeadTM {
         ++swa_count;
     }
 
+    void prepare_swa_weights() {
+        if (swa_count <= 0) return;
+        W_swa.resize(W.size());
+        bias_swa.resize(num_classes);
+        const int sc = swa_count;
+        int mx = 0;
+        for (size_t i = 0; i < W.size(); ++i) {
+            int16_t v = static_cast<int16_t>(W_acc[i] / sc);
+            W_swa[i] = v;
+            int av = v < 0 ? -v : v;
+            if (av > mx) mx = av;
+        }
+        if (mx > cur_w_max) cur_w_max = mx;
+        for (int y = 0; y < num_classes; ++y) bias_swa[y] = static_cast<int32_t>(bias_acc[y] / sc);
+    }
+
     void reset_swa() {
         std::fill(W_acc.begin(), W_acc.end(), 0);
         std::fill(bias_acc.begin(), bias_acc.end(), 0);
+        W_swa.clear();
+        bias_swa.clear();
         swa_count = 0;
     }
 
     struct ForwardCache {
-        int oH = 0, oW = 0, n_pos = 0, stride32 = 0;
-        std::vector<int8_t> lut;
-        std::vector<int8_t> patch_i8;
+        const TernaryMap* in_map_ptr = nullptr;
+        const int8_t* cached_plane_base = nullptr;
+        std::vector<const int8_t*> lit_ptrs;
         std::vector<uint8_t> clause_fired;
         std::vector<uint8_t> clause_dropped;
-        std::vector<uint8_t> clause_quad; // [K * 8]
-        std::vector<int16_t> best_pos;
+        std::vector<uint8_t> clause_quad; // [K * Q_BINS]
+        std::vector<int16_t> best_g;      // Grid cell g in [0..G_grid)
         std::vector<int> active_clauses;
         std::vector<int> class_scores;
+        std::vector<int16_t> tmp_cls16;
     };
 
-    int forward(const TernaryMap& in_map, ForwardCache& cache, uint64_t sample_seed = 0, bool use_swa = false) const {
-        const int eff_span = (K_patch - 1) * dilation + 1;
-        const int half = eff_span / 2;
-        const int sy = (in_map.H >= eff_span) ? half : 0;
-        const int sx = (in_map.W >= eff_span) ? half : 0;
-        const int ey = (in_map.H >= eff_span) ? (in_map.H - half) : in_map.H;
-        const int ex = (in_map.W >= eff_span) ? (in_map.W - half) : in_map.W;
-        const int oH = (ey - sy + stride - 1) / stride;
-        const int oW = (ex - sx + stride - 1) / stride;
-        const int n_pos = oH * oW;
+    int forward(const TernaryMap& in_map, const ChannelPlane& plane, ForwardCache& cache,
+                uint64_t sample_seed = 0, bool use_swa = false) const {
         const bool is_train = (sample_seed != 0);
+        cache.in_map_ptr = &in_map;
 
-        cache.oH = oH; cache.oW = oW; cache.n_pos = n_pos;
-        build_halfmajor_avx2_lut(in_map, K_patch, stride, dilation, sy, sx, oH, oW, cache.lut, cache.stride32);
-
-        if (is_train) {
-            cache.patch_i8.resize(static_cast<size_t>(n_pos) * D_total);
-            for (int oy = 0; oy < oH; ++oy) {
-                int cy = sy + oy * stride;
-                for (int ox = 0; ox < oW; ++ox) {
-                    int cx = sx + ox * stride;
-                    int p = oy * oW + ox;
-                    extract_halfmajor_patch_i8(in_map, K_patch, dilation, cy, cx, oy, ox, oH, oW,
-                                               cache.patch_i8.data() + static_cast<size_t>(p) * D_total);
-                }
+        // Bind literal pointers ONCE per workspace (zero per-image overhead unless buffer reallocates!)
+        const int8_t* pbase = plane.data.data();
+        if (cache.cached_plane_base != pbase || static_cast<int>(cache.lit_ptrs.size()) != 2 * D_total) {
+            cache.cached_plane_base = pbase;
+            cache.lit_ptrs.resize(static_cast<size_t>(2 * D_total));
+            const int8_t* lbase = loc_plane.data();
+            for (int lit = 0; lit < 2 * D_total; ++lit) {
+                int32_t off = lit_off[lit];
+                cache.lit_ptrs[lit] = (off >= 0) ? (pbase + off) : (lbase + (-off - 1));
             }
         }
 
         cache.clause_fired.assign(K, 0);
         cache.clause_dropped.assign(K, 0);
-        cache.clause_quad.assign(static_cast<size_t>(K) * Q_BINS, 0);
-        cache.best_pos.assign(K, 0);
+        if (cache.clause_quad.size() != static_cast<size_t>(K) * Q_BINS) {
+            cache.clause_quad.resize(static_cast<size_t>(K) * Q_BINS);
+        }
+        if (static_cast<int>(cache.best_g.size()) != K) cache.best_g.resize(K);
         cache.active_clauses.clear();
 
         const bool do_drop = is_train && (drop_num > 0 && drop_den > 1);
         FastRNG local_rng(sample_seed ? sample_seed : 1ULL);
-        std::vector<uint8_t> fire_buf;
-        if (is_train) fire_buf.resize(n_pos);
-        const uint16_t* qm_ptr = pos_quad_mask.data();
+        const int8_t* const* lptrs = cache.lit_ptrs.data();
+        const uint16_t* qm_ptr = grid_quad_mask.data();
+        uint32_t fmasks[8];
 
         for (int k = 0; k < K; ++k) {
             if (do_drop && drop_clause_skip(sample_seed, k, drop_num, drop_den)) {
@@ -324,41 +424,116 @@ struct ConvPatchHeadTM {
                 continue;
             }
             uint8_t* qout = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-            if (!is_train) {
-                int fp = -1;
-                int cnt = bank.eval_clause_avx2_quad(k, cache.lut.data(), cache.stride32, n_pos, qm_ptr,
-                                                     grade_cap, quad_cap, global_cap, qout, nullptr, &fp, nullptr);
-                if (cnt > 0) {
-                    cache.clause_fired[k] = 1;
-                    cache.best_pos[k] = static_cast<int16_t>(fp >= 0 ? fp : 0);
-                    cache.active_clauses.push_back(k);
-                }
-            } else {
-                int fp = -1, bp = 0;
-                int cnt = bank.eval_clause_avx2_quad(k, cache.lut.data(), cache.stride32, n_pos, qm_ptr,
-                                                     grade_cap, quad_cap, global_cap, qout, fire_buf.data(), &fp, &bp);
-                if (cnt > 0) {
-                    cache.clause_fired[k] = 1;
-                    cache.active_clauses.push_back(k);
+            int fg = -1;
+            int cnt = bank.eval_clause_avx2_plane(k, n_blk, lptrs, valid_masks, qm_ptr, n_pos, first_valid_g,
+                                                  grade_cap, quad_cap, global_cap, qout,
+                                                  is_train ? fmasks : nullptr, &fg);
+            if (cnt > 0) {
+                cache.clause_fired[k] = 1;
+                cache.active_clauses.push_back(k);
+                if (is_train && cnt > 1) {
                     int pick = static_cast<int>(local_rng.bounded(static_cast<uint32_t>(cnt)));
-                    int chosen = fp;
-                    for (int p = fp; p < n_pos; ++p) {
-                        if (fire_buf[p] && pick-- == 0) { chosen = p; break; }
+                    int chosen = fg;
+                    for (int b = 0; b < n_blk; ++b) {
+                        uint32_t m = fmasks[b];
+                        int pc = popcnt32(m);
+                        if (pick < pc) {
+                            while (pick-- > 0) m &= m - 1U;
+                            chosen = b * 32 + ctz32(m);
+                            break;
+                        }
+                        pick -= pc;
                     }
-                    cache.best_pos[k] = static_cast<int16_t>(chosen);
+                    cache.best_g[k] = static_cast<int16_t>(chosen);
                 } else {
-                    cache.best_pos[k] = static_cast<int16_t>(bp);
+                    cache.best_g[k] = static_cast<int16_t>(fg >= 0 ? fg : first_valid_g);
                 }
             }
         }
 
         const bool swa_on = use_swa && (swa_count > 0);
-        cache.class_scores.assign(num_classes, 0);
+        const bool use_swa_snap = swa_on && (W_swa.size() == W.size());
+        cache.class_scores.assign(C_PAD, 0);
         for (int y = 0; y < num_classes; ++y) {
-            cache.class_scores[y] = swa_on ? static_cast<int>(bias_acc[y] / swa_count) : bias[y];
+            cache.class_scores[y] = use_swa_snap ? bias_swa[y] : (swa_on ? static_cast<int>(bias_acc[y] / swa_count) : bias[y]);
         }
 
-        if (swa_on) {
+        if (!swa_on || use_swa_snap) {
+            const int16_t* w_base = use_swa_snap ? W_swa.data() : W.data();
+            int* sc_ptr = cache.class_scores.data();
+            if (C_PAD == 16) {
+                // Fast register-resident 16-class path (MNIST/K-MNIST/F-MNIST/CIFAR-10)!
+                __m256i sc0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr));
+                __m256i sc1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + 8));
+                for (int k : cache.active_clauses) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * 16;
+                    for (int q = 0; q < Q_BINS; ++q) {
+                        int a = qv[q];
+                        if (a == 0) continue;
+                        const int16_t* wr = wb + static_cast<size_t>(q) * 16;
+                        __m256i va = _mm256_set1_epi32(a);
+                        sc0 = _mm256_add_epi32(sc0, _mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr))), va));
+                        sc1 = _mm256_add_epi32(sc1, _mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + 8))), va));
+                    }
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr), sc0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + 8), sc1);
+            } else if (cur_w_max <= 256) {
+                // 16-wide int16 AVX2 bin-fused path for 100/200 classes (max 12*8*256 = 24,576 < 32,767!)
+                // Eliminates 5-8x sc_ptr load/store traffic and doubles SIMD lane width!
+                if (static_cast<int>(cache.tmp_cls16.size()) < C_PAD) cache.tmp_cls16.resize(C_PAD);
+                int16_t* tmp = cache.tmp_cls16.data();
+                for (int k : cache.active_clauses) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * C_PAD;
+                    int q_list[Q_BINS];
+                    int nq = 0;
+                    for (int q = 0; q < Q_BINS; ++q) if (qv[q]) q_list[nq++] = q;
+                    if (nq == 0) continue;
+                    int q0 = q_list[0];
+                    const __m256i va0 = _mm256_set1_epi16(static_cast<int16_t>(qv[q0]));
+                    const int16_t* wr0 = wb + static_cast<size_t>(q0) * C_PAD;
+                    for (int y = 0; y < C_PAD; y += 16) {
+                        __m256i acc = _mm256_mullo_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr0 + y)), va0);
+                        for (int qi = 1; qi < nq; ++qi) {
+                            int q = q_list[qi];
+                            __m256i va = _mm256_set1_epi16(static_cast<int16_t>(qv[q]));
+                            __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb + static_cast<size_t>(q) * C_PAD + y));
+                            acc = _mm256_add_epi16(acc, _mm256_mullo_epi16(wv, va));
+                        }
+                        __m128i lo = _mm256_castsi256_si128(acc);
+                        __m128i hi = _mm256_extracti128_si256(acc, 1);
+                        __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)), _mm256_cvtepi16_epi32(lo));
+                        __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)), _mm256_cvtepi16_epi32(hi));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
+                    }
+                }
+                (void)tmp;
+            } else {
+                for (int k : cache.active_clauses) {
+                    const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                    const int16_t* wb = w_base + static_cast<size_t>(k) * Q_BINS * C_PAD;
+                    for (int q = 0; q < Q_BINS; ++q) {
+                        int a = qv[q];
+                        if (a == 0) continue;
+                        const int16_t* wr = wb + static_cast<size_t>(q) * C_PAD;
+                        const __m256i va = _mm256_set1_epi32(a);
+                        for (int y = 0; y < C_PAD; y += 16) {
+                            __m128i wlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y));
+                            __m128i whi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y + 8));
+                            __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)),
+                                                          _mm256_mullo_epi32(_mm256_cvtepi16_epi32(wlo), va));
+                            __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)),
+                                                          _mm256_mullo_epi32(_mm256_cvtepi16_epi32(whi), va));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
+                        }
+                    }
+                }
+            }
+        } else {
             const int sc = swa_count;
             for (int k : cache.active_clauses) {
                 const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
@@ -368,17 +543,6 @@ struct ConvPatchHeadTM {
                     if (a == 0) continue;
                     const int32_t* wr = wb + static_cast<size_t>(q) * C_PAD;
                     for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * static_cast<int>(wr[y] / sc);
-                }
-            }
-        } else {
-            for (int k : cache.active_clauses) {
-                const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
-                const int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
-                for (int q = 0; q < Q_BINS; ++q) {
-                    int a = qv[q];
-                    if (a == 0) continue;
-                    const int16_t* wr = wb + static_cast<size_t>(q) * C_PAD;
-                    for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * wr[y];
                 }
             }
         }
@@ -393,6 +557,7 @@ struct ConvPatchHeadTM {
     void update_joint_weights(int true_label, int hardest_wrong,
                               const ForwardCache& cache, uint32_t p_num, uint32_t p_den,
                               int w_max_lim, FastRNG& rng) {
+        if (w_max_lim > cur_w_max) cur_w_max = w_max_lim;
         for (int k : cache.active_clauses) {
             if (p_num < p_den && !rng.bernoulli(p_num, p_den)) continue;
             const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
@@ -419,6 +584,7 @@ struct ConvPatchHeadTM {
     void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng) {
         const int T = T_margin;
         const int denom = 2 * T;
+        std::vector<int8_t> tmp_p;
 
         auto update_class = [&](int y, bool is_pos) {
             int s = std::clamp(cache.class_scores[y], -T, T);
@@ -430,7 +596,6 @@ struct ConvPatchHeadTM {
                 bias[y] = std::clamp(bias[y] + b_delta, -T * 2, T * 2);
             }
 
-            // Update weights of firing clauses for class y
             for (int k : cache.active_clauses) {
                 const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
                 int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
@@ -445,35 +610,40 @@ struct ConvPatchHeadTM {
                 }
             }
 
-            // Update automata of owner clauses for class y (pure AVX2 SIMD!)
             for (int k : class_clauses[y]) {
                 if (cache.clause_dropped[k]) continue;
                 if (!rng.bernoulli(prob_num, static_cast<uint32_t>(denom))) continue;
                 int8_t pol = owner_pol[k];
                 uint8_t fired = cache.clause_fired[k];
-                int p = cache.best_pos[k];
-                const int8_t* z_patch = cache.patch_i8.data() + static_cast<size_t>(p) * D_total;
-
                 bool do_t1 = (is_pos && pol > 0) || (!is_pos && pol < 0);
-                if (do_t1) {
-                    bank.feedback_type1_avx2(k, fired, z_patch, rng);
+                if (do_t1 && !fired) {
+                    bank.feedback_type1_avx2(k, 0, nullptr, rng);
                 } else if (fired) {
-                    bank.feedback_type2_avx2(k, z_patch, rng);
+                    if (static_cast<int>(tmp_p.size()) != D_total) tmp_p.resize(D_total);
+                    int g = cache.best_g[k];
+                    int oy = grid_oy[g], ox = grid_ox[g];
+                    extract_halfmajor_patch_i8(*cache.in_map_ptr, K_patch, dilation,
+                                               sy + oy * stride, sx + ox * stride,
+                                               oy, ox, oH, oW, tmp_p.data());
+                    if (do_t1) bank.feedback_type1_avx2(k, 1, tmp_p.data(), rng);
+                    else bank.feedback_type2_avx2(k, tmp_p.data(), rng);
                 }
             }
         };
 
-        // Positive update on true_label
         update_class(true_label, true);
 
-        // Negative update: hardest_wrong (neg_hard_pct%) or random wrong class (supports 10 OR 100 classes!)
         int hardest_wrong = (true_label + 1) % num_classes;
-        int hardest_s = -2000000000;
+        int second_wrong  = (true_label + 2) % num_classes;
+        int hardest_s = -2000000000, second_s = -2000000000;
         for (int y = 0; y < num_classes; ++y) {
             if (y == true_label) continue;
-            if (cache.class_scores[y] > hardest_s) {
-                hardest_s = cache.class_scores[y];
-                hardest_wrong = y;
+            int sc = cache.class_scores[y];
+            if (sc > hardest_s) {
+                second_s = hardest_s; second_wrong = hardest_wrong;
+                hardest_s = sc; hardest_wrong = y;
+            } else if (sc > second_s) {
+                second_s = sc; second_wrong = y;
             }
         }
         int neg_y = hardest_wrong;
@@ -482,9 +652,11 @@ struct ConvPatchHeadTM {
             neg_y = (r >= true_label) ? (r + 1) : r;
         }
         update_class(neg_y, false);
+        if (num_classes >= 50 && second_wrong != neg_y) {
+            update_class(second_wrong, false);
+        }
     }
 
-    // Dead-clause recycling: re-seed clauses with tiny total L1 weight norm
     int recycle_dead_clauses(FastRNG& rng, int min_l1 = 4) {
         int rec = 0;
         for (int k = 0; k < K; ++k) {
@@ -510,7 +682,6 @@ struct ConvPatchHeadTM {
         return rec;
     }
 
-    // Exact compact stripped inference bytes: uint16 active lits + unpadded int8 weights (only non-zero clauses!)
     size_t compact_inference_bytes() const {
         return bank.compact_literal_bytes() + static_cast<size_t>(K) * Q_BINS * num_classes;
     }
@@ -531,25 +702,31 @@ struct ConvPatchHeadTM {
         is.read(reinterpret_cast<char*>(W_acc.data()), W_acc.size() * sizeof(int32_t));
         is.read(reinterpret_cast<char*>(bias_acc.data()), bias_acc.size() * sizeof(int64_t));
         is.read(reinterpret_cast<char*>(&swa_count), sizeof(int));
+        int mx = W_max;
+        for (int16_t v : W) { int av = v < 0 ? -v : v; if (av > mx) mx = av; }
+        cur_w_max = mx;
     }
 };
 
-// Global Spatial-Pyramid Head (4x4 + 2x2 + 1x1 = 21 * C features, Half-Major Subspace Routed!)
+// Global Whole-Image Holistic Grid Head (H/4xW/4 + 4x4 + 2x2 + 1x1 pyramid, Half-Major Subspace Routed!)
 struct FlatPyrHeadTM {
     int num_classes = 10;
     int C_PAD = 16;
     int K = 0;
+    int H_grid = 0, W_grid = 0;
     int D = 0;
     int T_margin = 3000;
     int W_max = 128;
-    int grade_cap = 4;
+    int grade_cap = 16;
     uint32_t drop_num = 1;
     uint32_t drop_den = 4;
     int neg_hard_pct = 75;
 
     TernaryClauseBank bank;
     std::vector<int16_t> W;    // [K * C_PAD]
+    std::vector<int16_t> W_swa;
     std::vector<int32_t> bias; // [num_classes]
+    std::vector<int32_t> bias_swa;
     std::vector<int32_t> W_acc;
     std::vector<int64_t> bias_acc;
     int swa_count = 0;
@@ -558,16 +735,18 @@ struct FlatPyrHeadTM {
     std::vector<int8_t> owner_pol;
     std::vector<std::vector<int>> class_clauses;
 
-    void init(int n_cls, int num_clauses, int c_in, FastRNG& rng,
+    void init(int n_cls, int num_clauses, int h_grid, int w_grid, int c_in, FastRNG& rng,
               int t_margin = 3000, int w_max = 128,
-              uint32_t s_den = 128, int max_inc = 48,
-              int abs_num = 1, int abs_den = 3, int gr_cap = 4,
+              uint32_t s_den = 128, int max_inc = 140,
+              int abs_num = 1, int abs_den = 4, int gr_cap = 16,
               uint32_t d_num = 1, uint32_t d_den = 4, int nh_pct = 75,
               bool use_subspace_routing = true) {
         num_classes = n_cls;
         C_PAD = (n_cls + 15) & ~15;
         K = num_clauses;
-        const int H_dim = 21 * (c_in / 2);
+        H_grid = h_grid; W_grid = w_grid;
+        const int slots = h_grid * w_grid + 21;
+        const int H_dim = slots * (c_in / 2);
         D = 2 * H_dim;
         T_margin = t_margin; W_max = w_max;
         grade_cap = std::max(1, gr_cap);
@@ -609,25 +788,46 @@ struct FlatPyrHeadTM {
         for (int y = 0; y < num_classes; ++y) bias_acc[y] += bias[y];
         ++swa_count;
     }
+    void prepare_swa_weights() {
+        if (swa_count <= 0) return;
+        W_swa.resize(W.size());
+        bias_swa.resize(num_classes);
+        const int sc = swa_count;
+        for (size_t i = 0; i < W.size(); ++i) W_swa[i] = static_cast<int16_t>(W_acc[i] / sc);
+        for (int y = 0; y < num_classes; ++y) bias_swa[y] = static_cast<int32_t>(bias_acc[y] / sc);
+    }
     void reset_swa() {
         std::fill(W_acc.begin(), W_acc.end(), 0);
         std::fill(bias_acc.begin(), bias_acc.end(), 0);
+        W_swa.clear();
+        bias_swa.clear();
         swa_count = 0;
     }
 
     struct ForwardCache {
-        std::vector<int8_t> pyr_vec; // Half-major [21 * C_half | 21 * C_half]
+        std::vector<int8_t> pyr_vec;
+        std::vector<int8_t> lit_lut; // Branchless [2 * D] LUT in {-2, 0, +1}
         std::vector<uint8_t> act;
         std::vector<uint8_t> dropped;
         std::vector<int> active_clauses;
         std::vector<int> class_scores;
     };
 
-    // Builds half-major 4x4 + 2x2 + 1x1 spatial pyramid from an 8x8 (or 7x7) map
     static void build_pyramid_halfmajor(const TernaryMap& m, std::vector<int8_t>& out) {
         const int C = m.C, Ch = C / 2;
-        const int H_dim = 21 * Ch;
+        const int g_slots = m.H * m.W;
+        const int tot_slots = g_slots + 21;
+        const int H_dim = tot_slots * Ch;
         out.assign(2 * H_dim, 0);
+
+        for (int y = 0; y < m.H; ++y) {
+            for (int x = 0; x < m.W; ++x) {
+                int slot = y * m.W + x;
+                const int8_t* p = m.pixel_ptr(y, x);
+                std::copy(p, p + Ch, out.data() + slot * Ch);
+                std::copy(p + Ch, p + C, out.data() + H_dim + slot * Ch);
+            }
+        }
         auto emit_grid = [&](int gy, int gx, int slot_base) {
             for (int r = 0; r < gy; ++r) {
                 int y0 = (r * m.H) / gy, y1 = ((r + 1) * m.H) / gy;
@@ -650,13 +850,22 @@ struct FlatPyrHeadTM {
                 }
             }
         };
-        emit_grid(4, 4, 0);
-        emit_grid(2, 2, 16);
-        emit_grid(1, 1, 20);
+        emit_grid(4, 4, g_slots + 0);
+        emit_grid(2, 2, g_slots + 16);
+        emit_grid(1, 1, g_slots + 20);
     }
 
     int forward(const TernaryMap& in_map, ForwardCache& cache, uint64_t sample_seed = 0, bool use_swa = false) const {
         build_pyramid_halfmajor(in_map, cache.pyr_vec);
+        const int n_feat = static_cast<int>(cache.pyr_vec.size());
+        if (static_cast<int>(cache.lit_lut.size()) != 2 * n_feat) cache.lit_lut.resize(static_cast<size_t>(2 * n_feat));
+        int8_t* lut = cache.lit_lut.data();
+        const int8_t* pv = cache.pyr_vec.data();
+        for (int f = 0; f < n_feat; ++f) {
+            int8_t v = pv[f];
+            lut[f << 1]       = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
+            lut[(f << 1) | 1] = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
+        }
         cache.act.assign(K, 0);
         cache.dropped.assign(K, 0);
         cache.active_clauses.clear();
@@ -666,28 +875,41 @@ struct FlatPyrHeadTM {
                 cache.dropped[k] = 1;
                 continue;
             }
-            uint8_t g = bank.eval_clause_vec_graded(k, cache.pyr_vec.data(), grade_cap);
+            uint8_t g = bank.eval_clause_lut_graded(k, lut, grade_cap);
             cache.act[k] = g;
             if (g) cache.active_clauses.push_back(k);
         }
 
         const bool swa_on = use_swa && (swa_count > 0);
-        cache.class_scores.assign(num_classes, 0);
+        const bool use_swa_snap = swa_on && (W_swa.size() == W.size());
+        cache.class_scores.assign(C_PAD, 0);
         for (int y = 0; y < num_classes; ++y) {
-            cache.class_scores[y] = swa_on ? static_cast<int>(bias_acc[y] / swa_count) : bias[y];
+            cache.class_scores[y] = use_swa_snap ? bias_swa[y] : (swa_on ? static_cast<int>(bias_acc[y] / swa_count) : bias[y]);
         }
-        if (swa_on) {
+        if (!swa_on || use_swa_snap) {
+            const int16_t* w_base = use_swa_snap ? W_swa.data() : W.data();
+            int* sc_ptr = cache.class_scores.data();
+            for (int k : cache.active_clauses) {
+                int a = cache.act[k];
+                const int16_t* wr = w_base + static_cast<size_t>(k) * C_PAD;
+                const __m256i va = _mm256_set1_epi32(a);
+                for (int y = 0; y < C_PAD; y += 16) {
+                    __m128i wlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y));
+                    __m128i whi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + y + 8));
+                    __m256i s0 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y)),
+                                                  _mm256_mullo_epi32(_mm256_cvtepi16_epi32(wlo), va));
+                    __m256i s1 = _mm256_add_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_ptr + y + 8)),
+                                                  _mm256_mullo_epi32(_mm256_cvtepi16_epi32(whi), va));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y), s0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(sc_ptr + y + 8), s1);
+                }
+            }
+        } else {
             const int sc = swa_count;
             for (int k : cache.active_clauses) {
                 int a = cache.act[k];
                 const int32_t* wr = W_acc.data() + static_cast<size_t>(k) * C_PAD;
                 for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * static_cast<int>(wr[y] / sc);
-            }
-        } else {
-            for (int k : cache.active_clauses) {
-                int a = cache.act[k];
-                const int16_t* wr = W.data() + static_cast<size_t>(k) * C_PAD;
-                for (int y = 0; y < num_classes; ++y) cache.class_scores[y] += a * wr[y];
             }
         }
         int best_y = 0;
@@ -743,10 +965,16 @@ struct FlatPyrHeadTM {
         };
         update_class(true_label, true);
         int hardest_wrong = (true_label + 1) % num_classes;
-        int hardest_s = -2000000000;
+        int second_wrong  = (true_label + 2) % num_classes;
+        int hardest_s = -2000000000, second_s = -2000000000;
         for (int y = 0; y < num_classes; ++y) {
-            if (y != true_label && cache.class_scores[y] > hardest_s) {
-                hardest_s = cache.class_scores[y]; hardest_wrong = y;
+            if (y == true_label) continue;
+            int sc = cache.class_scores[y];
+            if (sc > hardest_s) {
+                second_s = hardest_s; second_wrong = hardest_wrong;
+                hardest_s = sc; hardest_wrong = y;
+            } else if (sc > second_s) {
+                second_s = sc; second_wrong = y;
             }
         }
         int neg_y = hardest_wrong;
@@ -755,6 +983,9 @@ struct FlatPyrHeadTM {
             neg_y = (r >= true_label) ? (r + 1) : r;
         }
         update_class(neg_y, false);
+        if (num_classes >= 50 && second_wrong != neg_y) {
+            update_class(second_wrong, false);
+        }
     }
 
     size_t compact_inference_bytes() const {
