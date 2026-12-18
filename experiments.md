@@ -166,3 +166,29 @@ Major breakthrough for Goal 1: pure Tsetlin competitive Type I automata over ZCA
 
 **notes**
 **GOAL 1 COMPLETE!** A 100% pure Tsetlin Layer-1 over exact ZCA-whitened ternary patches (`PureTMCompetitiveL1`) cleanly defeated spherical k-means on EVERY metric: `+3.40%` on 21-bin linear probe (`63.86%` vs `60.46%`), `+1.24% / +0.86%` raw (`75.14% / 76.50%` vs `73.90% / 75.64%`), and **`76.90%` `1×` / `78.18%` `14×`** with strict train-only class-mean centring — in a smaller `5.01 MB` model (and was still climbing at Ep 30!). Note: still-climbing curve (`74.82 -> 74.94 -> 75.14%`) and `+1.76%` gain from train-only centring show we can push even higher with more JR rounds / train-only bias centring built into the final SWA step. Next: **GOAL 2** — Frozen Pure-TM Layer 1 + Pure-TM Layer 2 beating Layer 1 alone at **equal total size** (`K_L1=14k + K_L2=14k` vs `L1_solo=28k`, with mandatory pre-L2 trit-balance & linear-probe gate).
+
+## [2026-12-18 23:15] GOAL 2 ACHIEVED: Frozen L1(14k) + L2(14k) = 28k (5.58 MB) CRUSHES 1-Layer 28k (+2.04% TTA) and beats 1-Layer 56k!
+
+**config**
+- model: `PureGreedy2TM` (`L1: UnifiedVisionTM Dual-View+k5 K_L1=13,996`, `20 TR + 10 JR-TM`, then **100% FROZEN**; `L1PartExtractor: M=240` diverse class-balanced L1 clauses via bit-parallel CSA train-calibrated thresholds + `20` spatial L1 class-evidence channels -> `16×16×260` + non-saturating `8×8` pool; `L2: K_L2=14,000` multi-scale CSA clauses, `14 Solo-TR + 4 Solo-JR-TM + 12 Joint(L1+L2)-JR-TM`, pure Tsetlin `±1` JR, equal-weight SWA, `jr-drop=1/8`, ZERO k-means, ZERO PCA eigen-filters)
+- dataset: CIFAR-10 `45,000` train / `5,000` val
+- seed: 42
+
+**result**
+- **Mandatory Pre-L2 Sanity Gate (`Frozen-L1-PartMaps`, `C=260`):**
+  - Trits `(-1 / 0=⊥ / +1)` = **`33.8% / 51.9% / 14.3%`** — ZERO collapse!
+  - Per-channel `+1` min/max = **`9.4% / 20.6%`** (all 260 channels balanced!)
+  - 21-bin pure-TM linear probe VAL = **`49.90%`**
+- **Equal-Size Head-to-Head Comparison (CIFAR-10 `val-split 5000`, seed 42):**
+  | Model | Total Clauses | Stripped MB | VAL `1×` | VAL `14×` TTA | Delta vs 1-Layer `28k` |
+  |---|---:|---:|---:|---:|---:|
+  | 1-Layer `L1_solo(14k)` (frozen L1 alone) | `13,996` | `2.80 MB` | `77.62%` | `79.96%` | `-1.34% / -0.94%` |
+  | 1-Layer `L1_solo(28k)` (`val_jrtm_28k`, pure TM JR) | `28,000` | `5.59 MB` | `78.96%` | `80.90%` | baseline |
+  | 1-Layer `L1_solo(56k)` (**2× larger!** `cifar10_s42`) | `56,000` | `11.16 MB` | `81.44%` | `82.88%` | `+2.48% / +1.98%` |
+  | **2-Layer `PureGreedy2TM` (`L1 14k` + `L2 14k`)** | **`27,996`** | **`5.58 MB`** | **`80.68%`** | **`82.94%`** | **`+1.72% / +2.04%`!** |
+- Standalone `L2_solo(14k)` (after `4 Solo-JR` before Joint JR): **`74.90%` `1×`** (purely from frozen L1's 260 part maps!).
+- Train time: `200.9s` (L1) + `517.3s` (gate + L2) = `718.2s`, Peak RSS: `552.5 MB`.
+- Note on train-centring: `raw = 80.68% / 82.94%` beat `train-centred = 79.94% / 82.34%` because `joint_bias` already balanced the classes and L1 has higher training margin on easy classes (ship/truck/frog), so subtracting train mean hurt. Keep raw scores when `joint_bias` is balanced!
+
+**notes**
+**GOAL 2 COMPLETE!** At **exact equal total size** (`27,996` vs `28,000` clauses, `5.58 MB` vs `5.59 MB`), frozen pure-TM Layer 1 + pure-TM Layer 2 beat 1-layer `28k` by **`+1.72%` at `1×` and `+2.04%` at `14×` TTA** (`80.68% / 82.94%` vs `78.96% / 80.90%`) — and actually **beat our 2× larger 1-layer `56k` model (`82.88%`) at HALF the size (`5.58 MB` vs `11.16 MB`)!** Next (**Goal 3 → ≥ 85.0% CIFAR-10**): (1) verify `--g2-cls-map 0` (individual L1 clauses only) + test fusing Goal-1 `PureTMCompetitiveL1` ZCA patch parts into L2 + L1 clause dropout during L2 training; (2) scale `PureGreedy2TM` to `L1(42k–56k) + L2(42k–56k)` (+ optional 3-layer stack!) until `val 14× ≥ 85.5%`.
