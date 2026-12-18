@@ -1,0 +1,26 @@
+{
+  "n_samples": 10000,
+  "total_clauses": 28000,
+  "avg_lits_per_clause": 46.9199,
+  "train_ta_bytes": 19392000,
+  "stripped_bytes": 5663516,
+  "stripped_bits": 45308128,
+  "active_clauses_mean": 5762.5954,
+  "active_clauses_pct": 20.5807,
+  "kleene_zero_pct": 41.0408,
+  "kleene_zero_v0_pct": 49.6674,
+  "kleene_zero_v1_pct": 32.4143,
+  "full_1x_acc": 96.3300,
+  "views": {
+    "v0": {"solo_acc": 95.8100, "loo_acc": 93.1400, "loo_drop": 3.1900},
+    "v1": {"solo_acc": 93.1200, "loo_acc": 95.6600, "loo_drop": 0.6700}
+  },
+  "heads": {
+    "hires": {"solo_acc": 91.0600, "loo_acc": 96.4700, "loo_drop": -0.1400},
+    "hires2": {"solo_acc": 92.9700, "loo_acc": 95.9500, "loo_drop": 0.3800},
+    "mid": {"solo_acc": 94.0800, "loo_acc": 96.0800, "loo_drop": 0.2500},
+    "coarse": {"solo_acc": 91.2300, "loo_acc": 95.8900, "loo_drop": 0.4400},
+    "wide": {"solo_acc": 85.4700, "loo_acc": 96.1400, "loo_drop": 0.1900},
+    "pyr": {"solo_acc": 87.2600, "loo_acc": 96.0600, "loo_drop": 0.2700}
+  }
+}
