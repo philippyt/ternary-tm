@@ -9,10 +9,10 @@
   - **Untouched 10k Test:** **`82.53%` `1×` / `84.03%` `14×` TTA** (train-only centred; raw: `82.10%` `1×` / `83.25%` `14×`)
   - **Held-out 5k Val:** `83.46%` `1×` / `84.98%` `14×` TTA (raw: `82.90%` `1×` / `84.32%` `14×`)
   - Equal-size 2-layer win (`28k`, `5.58 MB`): **`80.68% / 82.94%`** val vs `78.96% / 80.90%` 1-layer baseline (`+1.72% / +2.04%`).
-- **3-Rung Binary vs Ternary Ablation (`K=14k` Dual-View, CIFAR-10 Val 5k, Seed 42):**
-  - Classic Binary 2-TA CoTM (`26.12 MB` TA): `65.02%` `1×` / `68.86%` `14×`
-  - Binary Inputs + Signed 1-TA + Graded CSA (`13.06 MB` TA): `67.86%` `1×` / `68.84%` `14×`
-  - **Full Ternary Kleene TM (`13.06 MB` TA):** **`77.62%` `1×` / `79.26%` `14×`** (`+12.60% / +10.40%` over Classic 2-TA at `0.5×` TA RAM; `+9.76% / +10.42%` from Kleene `⊥` alone)
+- **Binary vs Ternary Kleene Ablation (`K=14k` Dual-View, CIFAR-10 Val 5k, Seed 42):**
+  - Classic Binary 2-TA CoTM (`S/T`-tuned, `26.12 MB` TA): `66.54%` `1×` / `69.80%` `14×` (lossless 2-bit `128ch`, `52.09 MB` TA: `64.92% / 68.82%`)
+  - Lossless 2-bit Binary (`128ch` `[is_pos, is_neg]`) + Signed 1-TA + Graded CSA (`26.05 MB` TA): `75.66%` `1×` / `77.26%` `14×` (`297.5s`)
+  - **Full Ternary Kleene TM (`64ch` `{-1, ⊥, +1}`, `13.06 MB` TA):** **`77.62%` `1×` / `79.26%` `14×`** (`210.5s`) — **`+11.08% / +9.46%`** over tuned Classic 2-TA (`0.5×` TA RAM), and **`+1.96% / +2.00%`** (`+6.86%` pre-JR) from Kleene `⊥` semantics alone over lossless 2-bit graded (`2×` less TA RAM, `1.41×` faster).
 - **Quick Start:** See [`unified_tm/README.md`](unified_tm/README.md) for build steps, exact CLI commands (including running seeds `101` & `202` for 3-seed confirmation), source layout, pitfalls, and next steps.
 
 ---

@@ -39,6 +39,7 @@ struct VisionConfig {
     bool dense_k5 = false; // If true, coarse & wide use dense 5x5 patches (zero extra stripped bytes!)
     int bit_max_mis = -1;  // -1 = int8 graded Kleene; 0..3 = Bit-Parallel 256-patch/YMM bounded-mismatch Kleene!
     bool binary_inputs = false; // Ablation: collapse all Kleene-0 unknowns to -1 (0.0% unknowns!)
+    bool binary_2bit = false;   // Ablation 2b: lossless 2-bit binary expansion {is_pos, is_neg} in {-1,+1} (0.0% unknowns, 100% ternary info!)
     bool classic_2ta = false;   // Ablation: classic 2 independent TAs per feature {x, ~x}
     uint64_t seed = 42;
 };
@@ -60,6 +61,7 @@ struct ViewBranch {
 
     struct Workspace {
         TernaryMap m0, m1, m2, m4;
+        TernaryMap b1, b2, b4; // Used only in binary_2bit lossless expansion ablation (Rung 2b)
         ChannelPlane p1, p2, p4;
         BitChannelPlane bp1, bp2, bp4;
         ConvPatchHeadTM::ForwardCache hires_c, hires2_c, mid_c, coarse_c, wide_c;
@@ -135,9 +137,32 @@ struct ViewBranch {
         for (int8_t& v : m.data) if (v == 0) v = -1;
     }
 
+    // Lossless half-major 2-bit binary expansion: preserves 100% of {-1, 0, +1} info as {is_pos, is_neg} in {-1, +1}
+    static inline void expand_2bit_halfmajor(const TernaryMap& src, TernaryMap& dst) {
+        const int H = src.H, W = src.W, C = src.C, Ch = C / 2;
+        dst.resize(H, W, C * 2);
+        const int np = H * W;
+        const int8_t* sp = src.data.data();
+        int8_t* dp = dst.data.data();
+        for (int p = 0; p < np; ++p) {
+            const int8_t* s = sp + static_cast<size_t>(p) * C;
+            int8_t* d0 = dp + static_cast<size_t>(p) * (C * 2);
+            int8_t* d1 = d0 + C;
+            for (int c = 0; c < Ch; ++c) {
+                int8_t v0 = s[c];
+                d0[c << 1]       = (v0 > 0) ? int8_t{1} : int8_t{-1};
+                d0[(c << 1) | 1] = (v0 < 0) ? int8_t{1} : int8_t{-1};
+                int8_t v1 = s[Ch + c];
+                d1[c << 1]       = (v1 > 0) ? int8_t{1} : int8_t{-1};
+                d1[(c << 1) | 1] = (v1 < 0) ? int8_t{1} : int8_t{-1};
+            }
+        }
+    }
+
     void forward(const Image& img, VisionScratch& vsc, Workspace& bws, bool extra_down,
                  uint64_t sample_seed, bool use_swa, int cutout_box, uint64_t cutout_seed,
-                 int bit_max_mis = -1, bool reuse_v0_base = false, bool binary_inputs = false) const {
+                 int bit_max_mis = -1, bool reuse_v0_base = false, bool binary_inputs = false,
+                 bool binary_2bit = false) const {
         if (extra_down) {
             encode_vision_dispatch(img, bws.m0, vsc, view_id, reuse_v0_base);
             if (cutout_box > 0 && cutout_seed != 0) {
@@ -152,75 +177,88 @@ struct ViewBranch {
                 if (crng.next_u32() & 1U) apply_kleene_cutout(bws.m1, crng, cutout_box);
             }
         }
-        if (binary_inputs) binarize_map(bws.m1);
+        if (binary_inputs && !binary_2bit) binarize_map(bws.m1);
         const bool is_tr = (sample_seed != 0);
         const uint64_t vmix = (view_id == 0) ? 0ULL : 0x9E3779B97F4A7C15ULL;
+        const bool bin_pyr = binary_inputs || binary_2bit;
         if (bit_max_mis >= 0) {
             if (has_hires || has_hires2) {
-                bws.bp1.build_stride2(bws.m1);
-                if (has_hires)  hires_head.forward_bit(bws.m1, bws.bp1, bws.hires_c,  bit_max_mis, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
-                if (has_hires2) hires2_head.forward_bit(bws.m1, bws.bp1, bws.hires2_c, bit_max_mis, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+                if (binary_2bit) expand_2bit_halfmajor(bws.m1, bws.b1);
+                const TernaryMap& tm1 = binary_2bit ? bws.b1 : bws.m1;
+                bws.bp1.build_stride2(tm1);
+                if (has_hires)  hires_head.forward_bit(tm1, bws.bp1, bws.hires_c,  bit_max_mis, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+                if (has_hires2) hires2_head.forward_bit(tm1, bws.bp1, bws.hires2_c, bit_max_mis, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
             }
             if (has_mid || has_coarse || has_wide || has_pyr) {
                 ternary_pool_2x2(bws.m1, bws.m2, 1);
-                if (binary_inputs) binarize_map(bws.m2);
+                if (binary_inputs && !binary_2bit) binarize_map(bws.m2);
                 if (has_mid || has_coarse) {
-                    bws.bp2.build_stride1(bws.m2);
-                    if (has_mid)    mid_head.forward_bit(bws.m2, bws.bp2, bws.mid_c,    bit_max_mis, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
-                    if (has_coarse) coarse_head.forward_bit(bws.m2, bws.bp2, bws.coarse_c, bit_max_mis, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                    if (binary_2bit) expand_2bit_halfmajor(bws.m2, bws.b2);
+                    const TernaryMap& tm2 = binary_2bit ? bws.b2 : bws.m2;
+                    bws.bp2.build_stride1(tm2);
+                    if (has_mid)    mid_head.forward_bit(tm2, bws.bp2, bws.mid_c,    bit_max_mis, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                    if (has_coarse) coarse_head.forward_bit(tm2, bws.bp2, bws.coarse_c, bit_max_mis, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
                 }
             }
             if (has_wide || has_pyr) {
                 ternary_pool_2x2(bws.m2, bws.m4, 1);
-                if (binary_inputs) binarize_map(bws.m4);
+                if (binary_inputs && !binary_2bit) binarize_map(bws.m4);
+                if (binary_2bit) expand_2bit_halfmajor(bws.m4, bws.b4);
+                const TernaryMap& tm4 = binary_2bit ? bws.b4 : bws.m4;
                 if (has_wide) {
-                    bws.bp4.build_stride1(bws.m4);
-                    wide_head.forward_bit(bws.m4, bws.bp4, bws.wide_c, bit_max_mis, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
+                    bws.bp4.build_stride1(tm4);
+                    wide_head.forward_bit(tm4, bws.bp4, bws.wide_c, bit_max_mis, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
                 }
-                if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa, binary_inputs, bit_max_mis == 0);
+                if (has_pyr) pyr_head.forward(tm4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa, bin_pyr, bit_max_mis == 0);
             }
             return;
         }
         if (has_hires || has_hires2) {
+            if (binary_2bit) expand_2bit_halfmajor(bws.m1, bws.b1);
+            const TernaryMap& tm1 = binary_2bit ? bws.b1 : bws.m1;
             const bool csa_h1 = has_hires  && (hires_head.G_grid <= 256 && hires_head.n_blk >= 3 && hires_head.bank.max_included <= 80);
             const bool csa_h2 = has_hires2 && (hires2_head.G_grid <= 256 && hires2_head.n_blk >= 3 && hires2_head.bank.max_included <= 80);
-            if (csa_h1 || csa_h2) bws.bp1.build_stride2(bws.m1);
-            if ((has_hires && !csa_h1) || (has_hires2 && !csa_h2)) bws.p1.build_stride2(bws.m1);
+            if (csa_h1 || csa_h2) bws.bp1.build_stride2(tm1);
+            if ((has_hires && !csa_h1) || (has_hires2 && !csa_h2)) bws.p1.build_stride2(tm1);
             if (has_hires) {
-                if (csa_h1) hires_head.forward_csa(bws.m1, bws.bp1, bws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
-                else        hires_head.forward(bws.m1, bws.p1, bws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+                if (csa_h1) hires_head.forward_csa(tm1, bws.bp1, bws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
+                else        hires_head.forward(tm1, bws.p1, bws.hires_c, is_tr ? (sample_seed ^ 0x11111111ULL ^ vmix) : 0ULL, use_swa);
             }
             if (has_hires2) {
-                if (csa_h2) hires2_head.forward_csa(bws.m1, bws.bp1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
-                else        hires2_head.forward(bws.m1, bws.p1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+                if (csa_h2) hires2_head.forward_csa(tm1, bws.bp1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
+                else        hires2_head.forward(tm1, bws.p1, bws.hires2_c, is_tr ? (sample_seed ^ 0x66666666ULL ^ vmix) : 0ULL, use_swa);
             }
         }
         if (has_mid || has_coarse || has_wide || has_pyr) {
             ternary_pool_2x2(bws.m1, bws.m2, 1);
-            if (binary_inputs) binarize_map(bws.m2);
+            if (binary_inputs && !binary_2bit) binarize_map(bws.m2);
             if (has_mid || has_coarse) {
+                if (binary_2bit) expand_2bit_halfmajor(bws.m2, bws.b2);
+                const TernaryMap& tm2 = binary_2bit ? bws.b2 : bws.m2;
                 const bool csa_m = has_mid    && (mid_head.G_grid <= 256 && mid_head.n_blk >= 3 && mid_head.bank.max_included <= 80);
                 const bool csa_c = has_coarse && (coarse_head.G_grid <= 256 && coarse_head.n_blk >= 3 && coarse_head.bank.max_included <= 80);
-                if (csa_m || csa_c) bws.bp2.build_stride1(bws.m2);
-                if ((has_mid && !csa_m) || (has_coarse && !csa_c)) bws.p2.build_stride1(bws.m2);
+                if (csa_m || csa_c) bws.bp2.build_stride1(tm2);
+                if ((has_mid && !csa_m) || (has_coarse && !csa_c)) bws.p2.build_stride1(tm2);
                 if (has_mid) {
-                    if (csa_m) mid_head.forward_csa(bws.m2, bws.bp2, bws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
-                    else       mid_head.forward(bws.m2, bws.p2, bws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                    if (csa_m) mid_head.forward_csa(tm2, bws.bp2, bws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
+                    else       mid_head.forward(tm2, bws.p2, bws.mid_c, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
                 }
                 if (has_coarse) {
-                    if (csa_c) coarse_head.forward_csa(bws.m2, bws.bp2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
-                    else       coarse_head.forward(bws.m2, bws.p2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                    if (csa_c) coarse_head.forward_csa(tm2, bws.bp2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
+                    else       coarse_head.forward(tm2, bws.p2, bws.coarse_c, is_tr ? (sample_seed ^ 0x33333333ULL ^ vmix) : 0ULL, use_swa);
                 }
             }
         }
         if (has_wide || has_pyr) {
             ternary_pool_2x2(bws.m2, bws.m4, 1);
-            if (binary_inputs) binarize_map(bws.m4);
+            if (binary_inputs && !binary_2bit) binarize_map(bws.m4);
+            if (binary_2bit) expand_2bit_halfmajor(bws.m4, bws.b4);
+            const TernaryMap& tm4 = binary_2bit ? bws.b4 : bws.m4;
             if (has_wide) {
-                bws.p4.build_stride1(bws.m4);
-                wide_head.forward(bws.m4, bws.p4, bws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
+                bws.p4.build_stride1(tm4);
+                wide_head.forward(tm4, bws.p4, bws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
             }
-            if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa, binary_inputs, false);
+            if (has_pyr) pyr_head.forward(tm4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa, bin_pyr, false);
         }
     }
 
@@ -386,7 +424,7 @@ struct UnifiedVisionTM {
 
     void init(const VisionConfig& c) {
         cfg = c;
-        l0_C = universal_vision_channels(cfg.C);
+        l0_C = universal_vision_channels(cfg.C) * (cfg.binary_2bit ? 2 : 1);
         FastRNG rng(cfg.seed);
         extra_down = (cfg.H > 40 || cfg.W > 40);
 
@@ -483,7 +521,7 @@ struct UnifiedVisionTM {
         if (ws.br.size() != branches.size()) ws.br.resize(branches.size());
         for (size_t b = 0; b < branches.size(); ++b) {
             bool reuse_base = (b > 0 && branches[0].view_id == 0 && branches[b].view_id == 1);
-            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed, cfg.bit_max_mis, reuse_base, cfg.binary_inputs);
+            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed, cfg.bit_max_mis, reuse_base, cfg.binary_inputs, cfg.binary_2bit);
         }
         ws.scores.resize(cfg.num_classes);
         int best_y = 0;

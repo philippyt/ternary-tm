@@ -1848,6 +1848,23 @@ int main(int argc, char** argv) {
         cfg.classic_2ta = false;
         cfg.bit_max_mis = -1;
         cfg.grade_cap = 4;
+    } else if (ablate_mode == 3) {
+        cfg.binary_inputs = true;
+        cfg.binary_2bit = true;
+        cfg.classic_2ta = true;
+        cfg.bit_max_mis = 0;
+        cfg.grade_cap = 1;
+    } else if (ablate_mode == 4) {
+        cfg.binary_inputs = true;
+        cfg.binary_2bit = true;
+        cfg.classic_2ta = false;
+        cfg.bit_max_mis = -1;
+        cfg.grade_cap = 4;
+    } else if (ablate_mode == 5) {
+        cfg.binary_inputs = true;
+        cfg.classic_2ta = false;
+        cfg.bit_max_mis = 0;
+        cfg.grade_cap = 1;
     }
 
     if (preset == "tiny") {
@@ -1899,6 +1916,9 @@ int main(int argc, char** argv) {
     std::cout << (cfg.dense_k5 ? "+k5" : "");
     if (ablate_mode == 1) std::cout << "+ABLATE(bin-2TA-strict)";
     else if (ablate_mode == 2) std::cout << "+ABLATE(bin-1TA-graded)";
+    else if (ablate_mode == 3) std::cout << "+ABLATE(2bit-2TA-strict)";
+    else if (ablate_mode == 4) std::cout << "+ABLATE(2bit-1TA-graded)";
+    else if (ablate_mode == 5) std::cout << "+ABLATE(bin-1TA-strict)";
     else std::cout << "+TERNARY(kleene-1TA-graded)";
     if (cfg.bit_max_mis >= 0) std::cout << "+bitM" << cfg.bit_max_mis;
     std::cout << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()

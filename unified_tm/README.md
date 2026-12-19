@@ -21,17 +21,22 @@ All decisions below were made on a held-out 5,000-image validation split (`45,00
 - Seed 42 `98k` trained on 45,000 images (5k held out for val), `2846.4s` (`47.4 min`) on 8-core Ryzen 7 9800X3D, `1571.5 MB` Peak RSS. Log: [results/raw/pureg2_98k_s42.log](../results/raw/pureg2_98k_s42.log).
 - Train-centred accuracy subtracts a per-class mean vote offset computed strictly on 5,000 training samples (zero val/test leakage).
 
-### 2. 3-Rung Binary vs Ternary Kleene Ablation (`K=13,996`, Dual-View, CIFAR-10 VAL 5k, Seed 42)
+### 2. Binary vs Ternary Kleene Decomposition (`K=13,996`, Dual-View, CIFAR-10 VAL 5k, Seed 42)
 
-All 3 rungs use identical L0 encoders, 12-bin multi-scale heads, clauses, augmentations, and pure-TM `±1` JR (`20 TR + 10 JR-TM`, pre-fixed Ep 30):
+All 8 runs share identical L0 encoders, 12-bin multi-scale heads, clauses, augmentations, and pure-TM `±1` JR (`20 TR + 10 JR-TM`, pre-fixed Ep 30). Lossless 2-bit controls (`--ablate-mode 3|4`, `128ch`) encode every ternary trit as `[is_pos, is_neg] ∈ {-1,+1}^2` (100% identical information, `0.0%` Kleene `⊥`):
 
-| Rung | CLI Flag | Input Logic | TA Design | Eval Rule | `TrainTA` RAM | Stripped Inf | Train Time | `VAL 1×` | `VAL 14×` | Δ vs Rung 1 |
-|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
-| **1** | `--ablate-mode 1` | Binary `{-1,+1}` (`0% ⊥`) | 2 TAs `{x, ¬x}` | Strict AND (`mis=0`, grade `1`) | `26.12 MB` | `1.92 MB` | `186.1s` | `65.02%` | `68.86%` | baseline |
-| **2** | `--ablate-mode 2` | Binary `{-1,+1}` (`0% ⊥`) | 1 Signed TA | Graded `+1/−2` CSA | `13.06 MB` | `2.65 MB` | `298.3s` | `67.86%` | `68.84%` | `+2.84% / -0.02%` |
-| **3** | `--ablate-mode 0` | **Ternary `{-1, ⊥, +1}`** | **1 Signed TA** | **Graded `+1/0/−2` CSA** | **`13.06 MB`** | **`2.79 MB`** | **`210.5s`** | **`77.62%`** | **`79.26%`** | **`+12.60% / +10.40%`** |
+| Rung | CLI Flag (`S / T`) | Input Info | TA Design | Eval Rule | `TrainTA` | Time | `Ep 20 TR` | `VAL 1×` | `VAL 14×` |
+|---|---|---|---|---|---:|---:|---:|---:|---:|
+| **1** | `--ablate-mode 1` (`128/2600`) | 1-bit `64ch` (`0→-1`) | 2 TAs `{x,¬x}` | Strict AND | `26.12 MB` (`2×`) | `186.1s` | `59.96%` | `65.02%` | `68.86%` |
+| **1-tuned** | `--ablate-mode 1` (`32/1000`) | 1-bit `64ch` (`0→-1`) | 2 TAs `{x,¬x}` | Strict AND | `26.12 MB` (`2×`) | `203.7s` | `53.62%` | `66.54%` | `69.80%` |
+| **1b** | `--ablate-mode 5` (`128/2600`) | 1-bit `64ch` (`0→-1`) | 1 Signed TA | Strict AND | `13.06 MB` (`1×`) | `174.9s` | `57.12%` | `61.44%` | `65.10%` |
+| **2** | `--ablate-mode 2` (`128/2600`) | 1-bit `64ch` (`0→-1`) | 1 Signed TA | Graded CSA | `13.06 MB` (`1×`) | `298.3s` | `48.06%` | `67.86%` | `68.84%` |
+| **2b-classic** | `--ablate-mode 3` (`128/2600`) | 3-val `128ch` lossless | 2 TAs `{x,¬x}` | Strict AND | `52.09 MB` (`4×`) | `185.2s` | `59.64%` | `63.46%` | `66.80%` |
+| **2b-classic-tuned** | `--ablate-mode 3` (`32/1000`) | 3-val `128ch` lossless | 2 TAs `{x,¬x}` | Strict AND | `52.09 MB` (`4×`) | `216.0s` | `49.84%` | `64.92%` | `68.82%` |
+| **2b-graded** | `--ablate-mode 4` (`128/2600`) | 3-val `128ch` lossless | 1 Signed TA | Graded CSA | `26.05 MB` (`2×`) | `297.5s` | `67.26%` | `75.66%` | `77.26%` |
+| **3 (ours)** | `--ablate-mode 0` (`128/2600`) | **3-val `64ch` + Kleene `⊥`** | **1 Signed TA** | **Graded Kleene** | **`13.06 MB` (`1×`)** | **`210.5s`** | **`74.12%`** | **`77.62%`** | **`79.26%`** |
 
-- **Rung 2 → Rung 3 (`+9.76% 1× / +10.42% 14×`, `1.42×` faster)** isolates Kleene `⊥` alone at identical TA memory and hyperparameters: collapsing `⊥ → -1` turns flat/ambiguous background pixels into confident `-1`s that flood clauses with `¬x` literals under Type I feedback.
+- **Causal breakdown:** Classic strict-AND CoTM cannot use lossless 3-valued info even when `S/T`-tuned (`64.92% / 68.82%` at `4×` TA RAM). Graded CSA + 3-valued info (`Rung 2 → 2b-graded`) contributes **`+7.80% 1× / +8.42% 14×`**. Holding information, 1-TA, and graded CSA identical (`Rung 2b-graded → 3`), **Kleene `⊥` semantics alone** adds **`+6.86%` at end of TR** and **`+1.96% 1× / +2.00% 14×`** after JR while using **`2×` less TA RAM** (`13.06 MB` vs `26.05 MB`) and running **`1.41×` faster**.
 
 ### 3. Controlled Top-Down Feedback Experiment (`L1 14k + L2 14k`, CIFAR-10 VAL 5k, Seed 42)
 

@@ -491,7 +491,34 @@ static void test_binary_2ta_ablation() {
         for (int8_t v : br.pyr_c.pyr_vec) assert(v == -1 || v == 1);
     }
     vm_bin.backward_and_update(1, ws, rng2);
-    std::cout << "[PASS] test_binary_2ta_ablation (2x TA bytes, 0.0% unknowns, strict AND, 2-TA feedback verified!)\n";
+
+    // Verify Rung 2b lossless 2-bit binary expansion: exact bijection with {-1,0,+1}, 0.0% unknowns, 2x channels!
+    VisionConfig vc2b = vc;
+    vc2b.binary_inputs = true; vc2b.binary_2bit = true; vc2b.classic_2ta = false; vc2b.bit_max_mis = -1; vc2b.grade_cap = 4;
+    UnifiedVisionTM vm_2b;
+    vm_2b.init(vc2b);
+    assert(vm_2b.l0_C == 2 * vm_tern.l0_C);
+    UnifiedVisionTM::Workspace ws2b;
+    vm_2b.forward(img, ws2b, 54321ULL, false);
+    for (const auto& br : ws2b.br) {
+        assert(br.b1.C == br.m1.C * 2);
+        const int Ch = br.m1.C / 2;
+        for (int p = 0; p < br.m1.H * br.m1.W; ++p) {
+            const int8_t* s = br.m1.data.data() + static_cast<size_t>(p) * br.m1.C;
+            const int8_t* d = br.b1.data.data() + static_cast<size_t>(p) * br.b1.C;
+            for (int c = 0; c < Ch; ++c) {
+                int8_t r0 = (d[c << 1] > 0) ? 1 : ((d[(c << 1) | 1] > 0) ? -1 : 0);
+                int8_t r1 = (d[br.m1.C + (c << 1)] > 0) ? 1 : ((d[br.m1.C + ((c << 1) | 1)] > 0) ? -1 : 0);
+                assert(r0 == s[c] && r1 == s[Ch + c]);
+            }
+        }
+        for (int8_t v : br.b1.data) assert(v == -1 || v == 1);
+        for (int8_t v : br.b2.data) assert(v == -1 || v == 1);
+        for (int8_t v : br.b4.data) assert(v == -1 || v == 1);
+        for (int8_t v : br.pyr_c.pyr_vec) assert(v == -1 || v == 1);
+    }
+    vm_2b.backward_and_update(1, ws2b, rng2);
+    std::cout << "[PASS] test_binary_2ta_ablation (2x TA bytes, 0.0% unknowns, strict AND, 2-TA feedback, & lossless 2-bit Rung 2b verified!)\n";
 }
 
 int main() {

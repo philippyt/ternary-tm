@@ -300,3 +300,31 @@ Confirmed **100% bit-exact reproduction** through L1, probe, and all 36 L2 epoch
 Decisive causal isolation:
 1. **Rung 2 → Rung 3 (`+9.76%` `1×` / `+10.42%` `14×` TTA, `1.42×` faster) isolates Kleene `⊥` alone** (identical signed 1-TA, identical graded CSA, identical `13.06 MB` TA memory, identical hyperparameters). When `⊥` is collapsed to `-1`, flat/ambiguous background pixels become confident `-1`s and Type I feedback floods each clause's 40-literal budget with `¬x` background literals (TR stalls at `48.06%` vs `74.12%` in Rung 3, and clauses cannot early-exit cleanly, making Rung 2 `1.42×` slower). With Kleene `⊥`, Type I/II feedback treats `zv == 0` as a strict no-op, forcing clauses to spend their budget exclusively on high-confidence edges and colors.
 2. **Rung 1 → Rung 3 (`+12.60%` `1×` / `+10.40%` `14×` TTA at `0.5×` TA memory):** Signed 1-TA + Kleene `⊥` + Graded CSA beats classic Binary 2-TA CoTM by over 10 points while halving training TA state bytes (`13.06 MB` vs `26.12 MB`). Caveat: Rung 1 uses the shared `S=128, T=2600, max_inc=40` hyperparameters rather than re-tuning `S/T` specifically for strict binary AND; Rung 2 vs Rung 3 has zero hyperparameter mismatch.
+
+
+## [2026-12-19 03:13] Follow-Up Control: Kleene Semantics vs 3-Valued Information (Rung 2b, Rung 1b, & Binary-Tuned S/T)
+
+**config**
+- motivation: isolate whether the `+9.76% 1× / +10.42% 14×` jump (`Rung 2 → Rung 3`) came from **3-valued information** (`log2(3)` vs `1` bit) vs **Kleene `⊥` semantics** (abstention + Type-I/II no-op), split `Rung 1 → 2` into `1 → 1b` (2-TA vs 1-TA) and `1b → 2` (strict AND vs graded), and check binary-tuned `S/T` (`S=32, T=1000, jm=5000`).
+- lossless 2-bit binary control (`binary_2bit=true`, `--ablate-mode 3|4`): expands each ternary channel `v ∈ {-1, 0, +1}` into two binary channels `{-1, +1}` per half (`[is_pos, is_neg]`: `+1→(+1,-1)`, `0→(-1,-1)`, `-1→(-1,+1)`), preserving 100% of Rung 3's `m1/m2/m4` information with `0.0%` Kleene unknowns (`L0=128ch`, verified exact bijection in `test_utm.cpp`).
+- exact same setup as prior ablation: `K=13,996` Dual-View, CIFAR-10 `45k/5k` val, `20 TR + 10 pure-TM ±1 JR`, `--tta 14`, seed `42`, pre-fixed Ep 30.
+- logs: `results/raw/ablate_{m4_2bit_1ta_graded,m3_2bit_2ta_strict,m5_bin_1ta_strict,m1_bin_2ta_tunedST,m3_2bit_2ta_tunedST}_s42.log`
+
+**result (Full Unified 8-Row Decomposition)**
+| Rung | Mode | Input Info | TA Design | Eval Rule | `S / T` | `TrainTA` | Time | `Ep 20 TR` | `VAL 1×` | `VAL 14×` |
+|---|---|---|---|---|---|---:|---:|---:|---:|---:|
+| **1** | `--ablate-mode 1` | 1-bit `64ch` (`0→-1`) | 2 TAs `{x,¬x}` | Strict AND | `128 / 2600` | `26.12 MB` (`2×`) | `186.1s` | `59.96%` | `65.02%` | `68.86%` |
+| **1-tuned** | `--ablate-mode 1` | 1-bit `64ch` (`0→-1`) | 2 TAs `{x,¬x}` | Strict AND | `32 / 1000` | `26.12 MB` (`2×`) | `203.7s` | `53.62%` | `66.54%` | `69.80%` |
+| **1b** | `--ablate-mode 5` | 1-bit `64ch` (`0→-1`) | 1 Signed TA | Strict AND | `128 / 2600` | `13.06 MB` (`1×`) | `174.9s` | `57.12%` | `61.44%` | `65.10%` |
+| **2** | `--ablate-mode 2` | 1-bit `64ch` (`0→-1`) | 1 Signed TA | Graded CSA | `128 / 2600` | `13.06 MB` (`1×`) | `298.3s` | `48.06%` | `67.86%` | `68.84%` |
+| **2b-classic** | `--ablate-mode 3` | **3-val `128ch` lossless** | 2 TAs `{x,¬x}` | Strict AND | `128 / 2600` | `52.09 MB` (`4×`) | `185.2s` | `59.64%` | `63.46%` | `66.80%` |
+| **2b-classic-tuned** | `--ablate-mode 3` | **3-val `128ch` lossless** | 2 TAs `{x,¬x}` | Strict AND | `32 / 1000` | `52.09 MB` (`4×`) | `216.0s` | `49.84%` | `64.92%` | `68.82%` |
+| **2b-graded** | `--ablate-mode 4` | **3-val `128ch` lossless** | 1 Signed TA | Graded CSA | `128 / 2600` | `26.05 MB` (`2×`) | `297.5s` | `67.26%` | `75.66%` | `77.26%` |
+| **3 (ours)** | `--ablate-mode 0` | **3-val `64ch` + Kleene `⊥`** | **1 Signed TA** | **Graded Kleene** | `128 / 2600` | **`13.06 MB` (`1×`)** | **`210.5s`** | **`74.12%`** | **`77.62%`** | **`79.26%`** |
+
+**notes**
+Critical correction to the initial 3-rung reading — every causal factor is now cleanly separated:
+1. **Classic strict-AND CoTM cannot leverage the 3-valued information even when `S/T`-tuned:** `Rung 1-tuned` (`66.54% / 69.80%`) gained `+1.52% / +0.94%` over default `S/T`, yet giving it the exact 3-valued info as 2 binary bits (`Rung 2b-classic-tuned`, `52.09 MB` TA = `4×` RAM) still *dropped* to `64.92% / 68.82%` (`-12.70% / -10.44%` below Rung 3).
+2. **Signed 1-TA needs graded evaluation (`1 → 1b → 2`):** Under strict binary AND, signed 1-TA actually *loses* `-3.58% / -3.76%` (`61.44% / 65.10%` vs `65.02% / 68.86%`). Adding Graded `+1/−2` CSA (`1b → 2`) adds `+6.42% 1× / +3.74% 14×`.
+3. **3-Valued information + Graded CSA (`2 → 2b-graded`) accounts for `+7.80% 1× / +8.42% 14×`** (`67.86% / 68.84%` → `75.66% / 77.26%`) — proving most of the raw gap over lossy 1-bit binary comes from preserving the 3-valued signal once graded CSA is enabled.
+4. **Kleene `⊥` semantics alone (`2b-graded → 3`, 100% identical information, TA type, and graded CSA) STILL wins on every axis:** **`+6.86%` at end of TR** (`67.26% → 74.12%`), **`+1.96% 1× / +2.00% 14×`** after JR (`75.66% / 77.26%` → `77.62% / 79.26%`), **`2.0×` less TA memory** (`13.06 MB` vs `26.05 MB`), and **`1.41×` faster training** (`210.5s` vs `297.5s`).
