@@ -1002,21 +1002,26 @@ int main(int argc, char** argv) {
         if (!save_val_scores_path.empty() && !sc_ev.empty())
             save_score_table(save_val_scores_path, static_cast<int>(eval_pool.size()), g2c.num_classes, sc_ev);
 
-        double te_1x = -1.0, te_tta = -1.0;
+        double te_1x_raw = -1.0, te_tta_raw = -1.0, te_1x_cen = -1.0, te_tta_cen = -1.0;
         if (final_only || val_pool.empty()) {
-            te_1x = eval_g2(te_ds.items, model.joint_swa_count > 0, true, 1, false);
-            te_tta = (tta_views > 1)
-                   ? eval_g2(te_ds.items, model.joint_swa_count > 0, true, tta_views, false, nullptr, !save_scores_path.empty() ? &sc_te : nullptr)
-                   : te_1x;
+            te_1x_raw = eval_g2(te_ds.items, model.joint_swa_count > 0, true, 1, false);
+            te_1x_cen = eval_g2(te_ds.items, model.joint_swa_count > 0, true, 1, true);
+            te_tta_raw = (tta_views > 1)
+                       ? eval_g2(te_ds.items, model.joint_swa_count > 0, true, tta_views, false, nullptr, nullptr)
+                       : te_1x_raw;
+            te_tta_cen = (tta_views > 1)
+                       ? eval_g2(te_ds.items, model.joint_swa_count > 0, true, tta_views, true, nullptr, !save_scores_path.empty() ? &sc_te : nullptr)
+                       : te_1x_cen;
             if (!save_scores_path.empty() && !sc_te.empty())
                 save_score_table(save_scores_path, static_cast<int>(te_ds.items.size()), g2c.num_classes, sc_te);
         }
 
         std::cout << "\n[FINAL-PUREG2] L1_solo=" << std::fixed << std::setprecision(2) << l1_ev_1x << "%/" << l1_ev_tta
                   << "% | L2_solo=" << l2s_1x << "%/" << l2s_tta
-                  << "% | L1+L2 raw=" << ev_1x_raw << "%/" << ev_tta_raw
-                  << "% | L1+L2 train-centred=" << ev_1x_cen << "%/" << ev_tta_cen
-                  << "% | TEST(centred)=" << te_1x << "%/" << te_tta
+                  << "% | VAL raw=" << ev_1x_raw << "%/" << ev_tta_raw
+                  << "% | VAL train-centred=" << ev_1x_cen << "%/" << ev_tta_cen
+                  << "% | TEST raw=" << te_1x_raw << "%/" << te_tta_raw
+                  << "% | TEST train-centred=" << te_1x_cen << "%/" << te_tta_cen
                   << "% | TotalK=" << (model.l1.total_clauses() + model.total_l2_clauses())
                   << " | Stripped=" << (model.total_compact_bytes() / 1048576.0)
                   << " MB | PeakRSS=" << std::setprecision(1) << get_peak_rss_mb() << " MB\n";
