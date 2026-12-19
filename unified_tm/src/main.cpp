@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
     int jr_tm_mode = 0;   // 0 = legacy margin JR; 1 = pure Tsetlin stochastic ±1 feedback JR
     int eval_tta_jr = 0;  // If >0, also log TTA every N JR epochs (for validation round-count tuning!)
     int bit_max_mis = -1; // -1 = bit-exact CSA graded; 0..3 = Two-Stage Bit-Parallel bounded-mismatch Kleene!
+    int ablate_mode = 0;  // 0 = Full Ternary Kleene (ours); 1 = Classic Binary 2-TA CoTM; 2 = Binary Inputs + Signed 1-TA + Graded
     int batch_ov = 0;     // 0 = auto (threads * 4)
     int comb_tr_ep = 0;   // Epoch to enable combined-vote TR feedback (0 = off; e.g. 5 = warm up Ep 1..4)
     int comb_tr_pct = 75; // Combined-vote blend % during combined TR (100 = pure combined, 75 = 75% comb + 25% head)
@@ -261,6 +262,7 @@ int main(int argc, char** argv) {
         else if (a == "--jr-tm" && i + 1 < argc) jr_tm_mode = std::stoi(argv[++i]);
         else if (a == "--eval-tta-jr" && i + 1 < argc) eval_tta_jr = std::stoi(argv[++i]);
         else if (a == "--bit-mis" && i + 1 < argc) bit_max_mis = std::stoi(argv[++i]);
+        else if (a == "--ablate-mode" && i + 1 < argc) ablate_mode = std::stoi(argv[++i]);
         else if (a == "--batch" && i + 1 < argc) batch_ov = std::stoi(argv[++i]);
         else if (a == "--comb-tr-ep" && i + 1 < argc) comb_tr_ep = std::stoi(argv[++i]);
         else if (a == "--comb-tr-pct" && i + 1 < argc) comb_tr_pct = std::stoi(argv[++i]);
@@ -1836,6 +1838,17 @@ int main(int argc, char** argv) {
     cfg.view_mode = view_mode;
     cfg.dense_k5 = (dense_k5 != 0);
     cfg.bit_max_mis = bit_max_mis;
+    if (ablate_mode == 1) {
+        cfg.binary_inputs = true;
+        cfg.classic_2ta = true;
+        cfg.bit_max_mis = 0;
+        cfg.grade_cap = 1;
+    } else if (ablate_mode == 2) {
+        cfg.binary_inputs = true;
+        cfg.classic_2ta = false;
+        cfg.bit_max_mis = -1;
+        cfg.grade_cap = 4;
+    }
 
     if (preset == "tiny") {
         cfg.hires_clauses = 1200; cfg.hires2_clauses = 1200; cfg.mid_clauses = 1200;
@@ -1884,6 +1897,9 @@ int main(int argc, char** argv) {
     const int jt_margin = (jt_margin_ov > 0) ? jt_margin_ov : (cfg.T_margin * 4);
     const int comb_T = cfg.T_margin * std::max(1, comb_tr_mult);
     std::cout << (cfg.dense_k5 ? "+k5" : "");
+    if (ablate_mode == 1) std::cout << "+ABLATE(bin-2TA-strict)";
+    else if (ablate_mode == 2) std::cout << "+ABLATE(bin-1TA-graded)";
+    else std::cout << "+TERNARY(kleene-1TA-graded)";
     if (cfg.bit_max_mis >= 0) std::cout << "+bitM" << cfg.bit_max_mis;
     std::cout << " L0=" << model.l0_C << "ch | K=" << model.total_clauses()
               << " | TrainTA=" << std::fixed << std::setprecision(2) << (model.train_state_bytes() / 1048576.0) << " MB"

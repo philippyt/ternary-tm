@@ -253,3 +253,50 @@ Clean negative result for this first top-down formulation — neither `A`, `B`, 
 2. **Schedule disruption:** running `[L2-ADAPT]` TR *after* Joint JR clamped `±512` JR weights back to `±128` (`80.76% → 76.54%`), costing `-0.40%` even in Greedy (`82.92%` vs `83.32%` continuous).
 3. **Control C insight:** direct class-label supervision of the 64 ZCA clauses barely moved the probe (`60.42% → 60.52%`) and slightly reduced L2 accuracy (`82.72%` vs `82.92%`), suggesting unsupervised competitive TA already forms a diverse local patch basis.
 If retrying top-down: lower rate by `16–20×` (`td_prob_den=64`, ~`10` updates/clause/epoch) and run alternating cycles *before* continuous Joint JR. Otherwise, greedy freezing + continuous JR (`84.98%` val at `98k`) is already cleaner and stronger.
+
+
+## [2026-12-19 02:36] 98k PureGreedy2TM Untouched CIFAR-10 Test Confirmation (Seed 42)
+
+**config**
+- model: `PureGreedy2TM` (`--task pureg2`), `L1(56k, dual-view+k5, max-shift=3, cutout=8, 22 TR + 12 pure-TM ±1 JR)` + frozen `L1PartExtractor(M=320 + 20 class-evidence ch)` + `PureTM-ZCA(P=4, M=96×2 + 16 DC = 208ch)` -> `C_l2=548`, `L2(42k, 18 L2-TR + 4 Solo-JR + 14 Joint-JR, L1-drop 1/6, cutout=4)`
+- dataset: CIFAR-10 `45,000` train / `5,000` held-out val / `10,000` untouched test (`--val-split 5000 --final-only 1`), seed `42`, pre-fixed final round Ep 36 (zero peak picking)
+- log & scores: `results/raw/pureg2_98k_s42.log`, `results/raw/pureg2_98k_s42_{val,test}_tta.bin`
+
+**result**
+| Split | Mode | `1×` | `14×` TTA | Notes |
+|---|---|---:|---:|---|
+| **VAL (5k)** | `L1(56k)` solo | `80.86%` | `82.60%` | `11.14 MB`, 100% bit-exact match vs prior run |
+| **VAL (5k)** | `L2(42k)` solo | `76.76%` | `80.32%` | Pre-L2 21-bin linear probe `62.16%` |
+| **VAL (5k)** | `L1 + L2` Raw | `82.90%` | `84.32%` | Pre-fixed final round Ep 36 |
+| **VAL (5k)** | `L1 + L2` Train-Centred | **`83.46%`** | **`84.98%`** | Strict 5k train-only mean offset (zero val/test leakage) |
+| **TEST (10k untouched)** | `L1 + L2` Raw | **`82.10%`** | **`83.25%`** | Val→Test gap: `-0.80%` (`1×`) / `-1.07%` (`14×`) |
+| **TEST (10k untouched)** | `L1 + L2` Train-Centred | **`82.53%`** | **`84.03%`** | Val→Test gap: `-0.93%` (`1×`) / `-0.95%` (`14×`) |
+
+- Total clauses: `97,998` (`L1 55,998 + L2 42,000`), stripped size: **`19.48 MB`**, Peak RSS: `1571.5 MB`, train time: `2846.4s` (`47.4 min`, 8 threads Ryzen 7 9800X3D).
+
+**notes**
+Confirmed **100% bit-exact reproduction** through L1, probe, and all 36 L2 epochs, landing **`84.03%` `14×` TTA (`82.53%` `1×`)** on the untouched 10,000-image CIFAR-10 test set (raw: `83.25%` `14×` / `82.10%` `1×`) — trained on only 45,000 images (5k held out for val), zero k-means/PCA/backprop, single `19.48 MB` pure-integer model. Per user request, stopped after Seed 42 (Seeds `101` and `202` can be run later with the exact CLI in `unified_tm/README.md` to complete the 3-seed mean ± std).
+
+
+## [2026-12-19 02:49] 3-Rung Binary vs Ternary Kleene Ablation (K=14k Dual-View, CIFAR-10 VAL 5k)
+
+**config**
+- model: `UnifiedVisionTM` (`--task vision`, `--view 2 --k5 1 --clauses 14000`, `K=13,996`, `T=2600`, `jm=13000`, `S=128`, `max_inc=40`, `drop=1/4`, `cutout=6`, `20 TR + 10 pure-TM ±1 JR` with equal-weight SWA, `w_max_jr=512`, `jr_drop=1/8`, `combTR(ep>=5,75%,Tc=13000)`, `--tta 14`, seed `42`)
+- dataset: CIFAR-10 `45,000` train / `5,000` held-out val (`--val-split 5000`), pre-fixed final round Ep 30
+- 3 controlled rungs (`--ablate-mode 1`, `2`, `0`), all sharing identical L0 encoders, 12-bin multi-scale conv heads, augmentations, and pure-TM `±1` JR:
+  - **Rung 1 (`--ablate-mode 1`):** Classic Binary 2-TA CoTM (`binary_inputs=true` collapsing `0 → -1` across `m1/m2/m4/pyr/loc`, 2 independent TAs `{x, ¬x}` per feature, strict `0`-mismatch binary AND `--bit-mis 0`, binary `grade_cap=1`)
+  - **Rung 2 (`--ablate-mode 2`):** Binary Inputs + Signed 1-TA + Graded CSA (`binary_inputs=true`, 1 signed TA per feature, graded `+1/−2` CSA, `grade_cap=4`) — isolates Kleene `⊥` alone vs Rung 3!
+  - **Rung 3 (`--ablate-mode 0`):** Full Ternary Kleene TM (`{−1, ⊥, +1}`, 1 signed TA per feature, graded `+1/0/−2` CSA, Kleene `⊥` Type-I/II no-op)
+- logs: `results/raw/ablate_bin_vs_tern_m{1,2,0}_s42.log`
+
+**result**
+| Rung | Mode | Input Logic | TA Design | Eval Rule | `TrainTA` RAM | Stripped Inf | Time | `VAL 1×` | `VAL 14×` | Δ vs Rung 1 |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| **1** | `--ablate-mode 1` | Binary `{-1,+1}` (`0% ⊥`) | 2 TAs `{x, ¬x}` | Strict AND (`mis=0`, grade `1`) | `26.12 MB` | `1.92 MB` | `186.1s` | `65.02%` | `68.86%` | baseline |
+| **2** | `--ablate-mode 2` | Binary `{-1,+1}` (`0% ⊥`) | 1 Signed TA | Graded `+1/−2` CSA | `13.06 MB` | `2.65 MB` | `298.3s` | `67.86%` | `68.84%` | `+2.84% / -0.02%` |
+| **3** | `--ablate-mode 0` | **Ternary `{-1, ⊥, +1}`** | **1 Signed TA** | **Graded `+1/0/−2` CSA** | **`13.06 MB`** | **`2.79 MB`** | **`210.5s`** | **`77.62%`** | **`79.26%`** | **`+12.60% / +10.40%`** |
+
+**notes**
+Decisive causal isolation:
+1. **Rung 2 → Rung 3 (`+9.76%` `1×` / `+10.42%` `14×` TTA, `1.42×` faster) isolates Kleene `⊥` alone** (identical signed 1-TA, identical graded CSA, identical `13.06 MB` TA memory, identical hyperparameters). When `⊥` is collapsed to `-1`, flat/ambiguous background pixels become confident `-1`s and Type I feedback floods each clause's 40-literal budget with `¬x` background literals (TR stalls at `48.06%` vs `74.12%` in Rung 3, and clauses cannot early-exit cleanly, making Rung 2 `1.42×` slower). With Kleene `⊥`, Type I/II feedback treats `zv == 0` as a strict no-op, forcing clauses to spend their budget exclusively on high-confidence edges and colors.
+2. **Rung 1 → Rung 3 (`+12.60%` `1×` / `+10.40%` `14×` TTA at `0.5×` TA memory):** Signed 1-TA + Kleene `⊥` + Graded CSA beats classic Binary 2-TA CoTM by over 10 points while halving training TA state bytes (`13.06 MB` vs `26.12 MB`). Caveat: Rung 1 uses the shared `S=128, T=2600, max_inc=40` hyperparameters rather than re-tuning `S/T` specifically for strict binary AND; Rung 2 vs Rung 3 has zero hyperparameter mismatch.

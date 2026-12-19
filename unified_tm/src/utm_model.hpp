@@ -38,6 +38,8 @@ struct VisionConfig {
     int view_mode = 0; // 0 = HOG + Color Opponents; 1 = Steerable/Chroma HOG + Hue Wheel; 2 = Dual-View (60/40 V0+V1)
     bool dense_k5 = false; // If true, coarse & wide use dense 5x5 patches (zero extra stripped bytes!)
     int bit_max_mis = -1;  // -1 = int8 graded Kleene; 0..3 = Bit-Parallel 256-patch/YMM bounded-mismatch Kleene!
+    bool binary_inputs = false; // Ablation: collapse all Kleene-0 unknowns to -1 (0.0% unknowns!)
+    bool classic_2ta = false;   // Ablation: classic 2 independent TAs per feature {x, ~x}
     uint64_t seed = 42;
 };
 
@@ -86,19 +88,22 @@ struct ViewBranch {
             hires_head.init(cfg.num_classes, k_hires, h1, w1, l0_C, 3, 2, rng,
                             T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                             cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
+                            cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1, cfg.binary_inputs);
+            if (cfg.classic_2ta) hires_head.bank.enable_classic_2ta(rng);
         }
         if (has_hires2) {
             hires2_head.init(cfg.num_classes, k_hires2, h1, w1, l0_C, 3, 2, rng,
                              T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2);
+                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 2, cfg.binary_inputs);
+            if (cfg.classic_2ta) hires2_head.bank.enable_classic_2ta(rng);
         }
         if (has_mid) {
             mid_head.init(cfg.num_classes, k_mid, h2, w2, l0_C, 3, 1, rng,
                           T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                           cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                          cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1);
+                          cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, 1, cfg.binary_inputs);
+            if (cfg.classic_2ta) mid_head.bank.enable_classic_2ta(rng);
         }
         if (has_coarse) {
             int ck = cfg.dense_k5 ? 5 : 3;
@@ -106,7 +111,8 @@ struct ViewBranch {
             coarse_head.init(cfg.num_classes, k_coarse, h2, w2, l0_C, ck, 1, rng,
                              T_branch, 128, cfg.spec_den, cfg.max_inc, 1, 2,
                              cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, cd);
+                             cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, cd, cfg.binary_inputs);
+            if (cfg.classic_2ta) coarse_head.bank.enable_classic_2ta(rng);
         }
         if (has_wide) {
             int wk = cfg.dense_k5 ? 5 : 3;
@@ -114,18 +120,24 @@ struct ViewBranch {
             wide_head.init(cfg.num_classes, k_wide, h4, w4, l0_C, wk, 1, rng,
                            T_branch, 128, cfg.spec_den, std::min(48, cfg.max_inc + 4), 2, 5,
                            cfg.grade_cap, cfg.quad_cap, cfg.global_cap,
-                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, wd);
+                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing, wd, cfg.binary_inputs);
+            if (cfg.classic_2ta) wide_head.bank.enable_classic_2ta(rng);
         }
         if (has_pyr) {
             pyr_head.init(cfg.num_classes, k_pyr, h4, w4, l0_C, rng,
                           std::max(300, T_branch / 3), 128, cfg.spec_den, 128, 1, 4, 16,
                           cfg.drop_num, cfg.drop_den, cfg.neg_hard_pct, cfg.use_subspace_routing);
+            if (cfg.classic_2ta) pyr_head.bank.enable_classic_2ta(rng);
         }
+    }
+
+    static inline void binarize_map(TernaryMap& m) {
+        for (int8_t& v : m.data) if (v == 0) v = -1;
     }
 
     void forward(const Image& img, VisionScratch& vsc, Workspace& bws, bool extra_down,
                  uint64_t sample_seed, bool use_swa, int cutout_box, uint64_t cutout_seed,
-                 int bit_max_mis = -1, bool reuse_v0_base = false) const {
+                 int bit_max_mis = -1, bool reuse_v0_base = false, bool binary_inputs = false) const {
         if (extra_down) {
             encode_vision_dispatch(img, bws.m0, vsc, view_id, reuse_v0_base);
             if (cutout_box > 0 && cutout_seed != 0) {
@@ -140,6 +152,7 @@ struct ViewBranch {
                 if (crng.next_u32() & 1U) apply_kleene_cutout(bws.m1, crng, cutout_box);
             }
         }
+        if (binary_inputs) binarize_map(bws.m1);
         const bool is_tr = (sample_seed != 0);
         const uint64_t vmix = (view_id == 0) ? 0ULL : 0x9E3779B97F4A7C15ULL;
         if (bit_max_mis >= 0) {
@@ -150,6 +163,7 @@ struct ViewBranch {
             }
             if (has_mid || has_coarse || has_wide || has_pyr) {
                 ternary_pool_2x2(bws.m1, bws.m2, 1);
+                if (binary_inputs) binarize_map(bws.m2);
                 if (has_mid || has_coarse) {
                     bws.bp2.build_stride1(bws.m2);
                     if (has_mid)    mid_head.forward_bit(bws.m2, bws.bp2, bws.mid_c,    bit_max_mis, is_tr ? (sample_seed ^ 0x22222222ULL ^ vmix) : 0ULL, use_swa);
@@ -158,11 +172,12 @@ struct ViewBranch {
             }
             if (has_wide || has_pyr) {
                 ternary_pool_2x2(bws.m2, bws.m4, 1);
+                if (binary_inputs) binarize_map(bws.m4);
                 if (has_wide) {
                     bws.bp4.build_stride1(bws.m4);
                     wide_head.forward_bit(bws.m4, bws.bp4, bws.wide_c, bit_max_mis, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
                 }
-                if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa);
+                if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa, binary_inputs, bit_max_mis == 0);
             }
             return;
         }
@@ -182,6 +197,7 @@ struct ViewBranch {
         }
         if (has_mid || has_coarse || has_wide || has_pyr) {
             ternary_pool_2x2(bws.m1, bws.m2, 1);
+            if (binary_inputs) binarize_map(bws.m2);
             if (has_mid || has_coarse) {
                 const bool csa_m = has_mid    && (mid_head.G_grid <= 256 && mid_head.n_blk >= 3 && mid_head.bank.max_included <= 80);
                 const bool csa_c = has_coarse && (coarse_head.G_grid <= 256 && coarse_head.n_blk >= 3 && coarse_head.bank.max_included <= 80);
@@ -199,11 +215,12 @@ struct ViewBranch {
         }
         if (has_wide || has_pyr) {
             ternary_pool_2x2(bws.m2, bws.m4, 1);
+            if (binary_inputs) binarize_map(bws.m4);
             if (has_wide) {
                 bws.p4.build_stride1(bws.m4);
                 wide_head.forward(bws.m4, bws.p4, bws.wide_c, is_tr ? (sample_seed ^ 0x44444444ULL ^ vmix) : 0ULL, use_swa);
             }
-            if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa);
+            if (has_pyr) pyr_head.forward(bws.m4, bws.pyr_c, is_tr ? (sample_seed ^ 0x55555555ULL ^ vmix) : 0ULL, use_swa, binary_inputs, false);
         }
     }
 
@@ -466,7 +483,7 @@ struct UnifiedVisionTM {
         if (ws.br.size() != branches.size()) ws.br.resize(branches.size());
         for (size_t b = 0; b < branches.size(); ++b) {
             bool reuse_base = (b > 0 && branches[0].view_id == 0 && branches[b].view_id == 1);
-            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed, cfg.bit_max_mis, reuse_base);
+            branches[b].forward(img, ws.vsc, ws.br[b], extra_down, sample_seed, use_swa, cutout_box, cutout_seed, cfg.bit_max_mis, reuse_base, cfg.binary_inputs);
         }
         ws.scores.resize(cfg.num_classes);
         int best_y = 0;

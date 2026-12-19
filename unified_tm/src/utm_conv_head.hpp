@@ -360,6 +360,8 @@ struct ConvPatchHeadTM {
     std::vector<int32_t> feat_bit_base;    // [D_total]: >=0 -> (par * C_in + ch) in BitChannelPlane; <0 -> -(loc_tag + 1)
     std::vector<int16_t> feat_bit_delta;   // [D_total]: linear 256-bit shift delta for spatial feature f
 
+    bool binary_inputs = false;
+
     void init(int n_cls, int num_clauses, int h_in, int w_in, int c_in,
               int k_patch, int strd, FastRNG& rng,
               int t_margin = 3000, int w_max = 128,
@@ -367,7 +369,8 @@ struct ConvPatchHeadTM {
               int abs_num = 1, int abs_den = 2,
               int gr_cap = 4, int q_cap = 6, int g_cap = 8,
               uint32_t d_num = 1, uint32_t d_den = 4, int nh_pct = 75,
-              bool use_subspace_routing = true, int dil = 1) {
+              bool use_subspace_routing = true, int dil = 1, bool bin_in = false) {
+        binary_inputs = bin_in;
         assert(strd == 1 || strd == 2);
         num_classes = n_cls;
         C_PAD = (n_cls + 15) & ~15;
@@ -475,6 +478,7 @@ struct ConvPatchHeadTM {
 
                 int8_t loc[6];
                 compute_loc_tags(oy, ox, oH, oW, loc);
+                if (binary_inputs) { for (int t = 0; t < 6; ++t) if (loc[t] == 0) loc[t] = -1; }
                 for (int t = 0; t < 6; ++t) {
                     if (loc[t] > 0) {
                         loc_plane[static_cast<size_t>(t << 1) * loc_stride + g] = 1;
@@ -1055,6 +1059,7 @@ struct ConvPatchHeadTM {
                     extract_halfmajor_patch_i8(*cache.in_map_ptr, K_patch, dilation,
                                                sy + oy * stride, sx + ox * stride,
                                                oy, ox, oH, oW, tmp_p.data());
+                    if (binary_inputs) { for (int8_t& v : tmp_p) if (v == 0) v = -1; }
                     if (do_t1) bank.feedback_type1_avx2(k, 1, tmp_p.data(), rng);
                     else bank.feedback_type2_avx2(k, tmp_p.data(), rng);
                 }
@@ -1311,8 +1316,10 @@ struct FlatPyrHeadTM {
         emit_grid(1, 1, g_slots + 20);
     }
 
-    int forward(const TernaryMap& in_map, ForwardCache& cache, uint64_t sample_seed = 0, bool use_swa = false) const {
+    int forward(const TernaryMap& in_map, ForwardCache& cache, uint64_t sample_seed = 0, bool use_swa = false,
+                bool bin_in = false, bool strict_and = false) const {
         build_pyramid_halfmajor(in_map, cache.pyr_vec);
+        if (bin_in) { for (int8_t& v : cache.pyr_vec) if (v == 0) v = -1; }
         const int n_feat = static_cast<int>(cache.pyr_vec.size());
         if (static_cast<int>(cache.lit_lut.size()) != 2 * n_feat) cache.lit_lut.resize(static_cast<size_t>(2 * n_feat));
         int8_t* lut = cache.lit_lut.data();
@@ -1331,7 +1338,8 @@ struct FlatPyrHeadTM {
                 cache.dropped[k] = 1;
                 continue;
             }
-            uint8_t g = bank.eval_clause_lut_graded(k, lut, grade_cap);
+            uint8_t g = strict_and ? bank.eval_clause_vec_bit_ref(k, pv, 0, 1)
+                                   : bank.eval_clause_lut_graded(k, lut, grade_cap);
             cache.act[k] = g;
             if (g) cache.active_clauses.push_back(k);
         }

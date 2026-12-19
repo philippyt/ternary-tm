@@ -423,12 +423,84 @@ static void test_layered_whitened_tm() {
     std::cout << "[PASS] test_greedy2_whitened_tm (WhitenedDense 64ch + Kleene OR-pool + L1->L2 trit maps 100% bit-exact!)\n";
 }
 
+static void test_binary_2ta_ablation() {
+    FastRNG rng(777);
+    TernaryClauseBank b1, b2;
+    b1.init(8, 32, rng, 16, 12, 1, 2, 8);
+    FastRNG rng2(777);
+    b2.init(8, 32, rng2, 16, 12, 1, 2, 8);
+    b2.enable_classic_2ta(rng2, 8);
+    assert(b2.train_state_bytes() == 2 * b1.train_state_bytes());
+
+    // Classic 2-TA allows both x and ~x for the same feature, which contradicts on binary inputs
+    b2.set_state_2ta(0, 3, 0, 20);
+    b2.set_state_2ta(0, 3, 1, 20);
+    assert(b2.inc_count[0] == 2);
+    std::vector<int8_t> z(32, -1);
+    z[3] = 1;
+    assert(b2.eval_clause_vec_bit_ref(0, z.data(), 0, 1) == 0); // strict AND rejects contradiction!
+    b2.set_state_2ta(0, 3, 1, 10); // exclude ~x via swap-delete
+    assert(b2.inc_count[0] == 1);
+    assert(b2.eval_clause_vec_bit_ref(0, z.data(), 0, 1) == 1); // matches x=+1 with grade 1
+
+    // Exercise Type I & II feedback in classic 2-TA mode and check flat_lits consistency
+    for (int step = 0; step < 50; ++step) {
+        for (int j = 0; j < 32; ++j) z[j] = (rng2.next_u32() & 1U) ? int8_t{1} : int8_t{-1};
+        b2.feedback_type1_avx2(step % 8, static_cast<uint8_t>(step & 1), z.data(), rng2);
+        b2.feedback_type2_avx2(step % 8, z.data(), rng2);
+    }
+    for (int k = 0; k < 8; ++k) {
+        int counted = 0;
+        const size_t base2 = b2.state_base[k] * 2ULL;
+        for (int j = 0; j < 32; ++j) {
+            for (int neg = 0; neg < 2; ++neg) {
+                if (b2.states_2ta[base2 + static_cast<size_t>(j) * 2ULL + static_cast<size_t>(neg)] >= TernaryClauseBank::INC_THRESH) {
+                    ++counted;
+                    int16_t pos = b2.lit_pos_2ta[base2 + static_cast<size_t>(j) * 2ULL + static_cast<size_t>(neg)];
+                    assert(pos >= 0 && pos < static_cast<int16_t>(b2.inc_count[k]));
+                    assert(b2.clause_lits_ptr(k)[pos] == static_cast<uint16_t>((j << 1) | neg));
+                }
+            }
+        }
+        assert(counted == static_cast<int>(b2.inc_count[k]));
+    }
+
+    // Verify UnifiedVisionTM binary_inputs=true has 0.0% Kleene unknowns across m1/m2/m4/pyr_vec
+    Image img; img.H = 32; img.W = 32; img.C = 3; img.label = 1;
+    img.px.resize(3 * 32 * 32);
+    for (size_t i = 0; i < img.px.size(); ++i) img.px[i] = static_cast<uint8_t>(rng2.bounded(256));
+
+    VisionConfig vc;
+    vc.H = 32; vc.W = 32; vc.C = 3; vc.num_classes = 4;
+    vc.hires_clauses = 32; vc.hires2_clauses = 32; vc.mid_clauses = 32;
+    vc.coarse_clauses = 32; vc.wide_clauses = 16; vc.pyr_clauses = 16;
+    vc.view_mode = 2; vc.dense_k5 = true;
+    vc.binary_inputs = true; vc.classic_2ta = true; vc.bit_max_mis = 0; vc.grade_cap = 1;
+    UnifiedVisionTM vm_bin, vm_tern;
+    vm_bin.init(vc);
+    vc.binary_inputs = false; vc.classic_2ta = false; vc.bit_max_mis = -1; vc.grade_cap = 4;
+    vm_tern.init(vc);
+    assert(vm_bin.train_state_bytes() == 2 * vm_tern.train_state_bytes());
+
+    UnifiedVisionTM::Workspace ws;
+    vm_bin.forward(img, ws, 12345ULL, false);
+    for (const auto& br : ws.br) {
+        for (int8_t v : br.m1.data) assert(v == -1 || v == 1);
+        for (int8_t v : br.m2.data) assert(v == -1 || v == 1);
+        for (int8_t v : br.m4.data) assert(v == -1 || v == 1);
+        for (int8_t v : br.pyr_c.pyr_vec) assert(v == -1 || v == 1);
+    }
+    vm_bin.backward_and_update(1, ws, rng2);
+    std::cout << "[PASS] test_binary_2ta_ablation (2x TA bytes, 0.0% unknowns, strict AND, 2-TA feedback verified!)\n";
+}
+
 int main() {
     test_kleene_zero_noop_and_subspace();
     test_vision_gray_and_rgb_and_affine();
     test_avx2_early_exit_bit_exact();
     test_sparse_fuzzy_tm_noisy_synthetic();
     test_layered_whitened_tm();
+    test_binary_2ta_ablation();
     std::cout << "ALL UNIFIED_TM UNIT TESTS PASSED!\n";
     return 0;
 }

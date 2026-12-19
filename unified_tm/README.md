@@ -1,33 +1,76 @@
 # `unified_tm` — Unified Ternary Tsetlin Machine Engine
 
-A pure-integer C++17 engine implementing Kleene three-valued (`{0, ⊥, 1}`) Tsetlin Machines for both dense vision (`UnifiedVisionTM`) and sparse text/tabular (`SparseFuzzyTM`) workloads. Zero floating-point arithmetic in training or inference; deterministic and bit-exact across multi-threaded runs.
+A pure-integer C++17 engine implementing Kleene three-valued (`{-1, 0=⊥, +1}`) Tsetlin Machines for dense vision (`UnifiedVisionTM`, `PureGreedy2TM`, `PureTMLayeredModel`) and sparse text/tabular (`SparseFuzzyTM`) workloads. Zero floating-point arithmetic in training or inference (aside from one-time train-only ZCA whitening preprocessing in `--task purel1` / `--task pureg2`); deterministic and bit-exact across multi-threaded runs.
 
-## Layout
+## Current Status & Verified Results (CIFAR-10)
+
+All decisions below were made on a held-out 5,000-image validation split (`45,000` train / `5,000` val) with train-only preprocessing and pre-fixed final-round evaluation (zero peak picking). All main-path models use pure Tsetlin learning only (zero k-means, zero PCA eigen-filters, zero backprop/margin perceptrons; `--jr-tm 1` stochastic `±1` feedback JR).
+
+### 1. 2-Layer Pure-TM Progression (`PureGreedy2TM` / `PureTMLayeredModel`)
+
+| Milestone / Model | Clauses (`K`) | Stripped Size | Pre-L2 21-bin Probe | VAL Raw (`1× / 14×`) | VAL Train-Centred (`1× / 14×`) | Untouched TEST Raw (`1× / 14×`) | Untouched TEST Train-Centred (`1× / 14×`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `[NON-TM K-MEANS REF]` `ZCADict` (`272ch`, reference only) | `28,000` | `5.0 MB` | `60.46%` | `73.90% / 75.64%` | — | — | — |
+| **Goal 1:** `PureTM-L1` (`--task purel1`, ZCA + competitive TA L1, zero k-means/HOG) | `28,128` | `5.01 MB` | **`63.86%`** | `75.14% / 76.50%` | `76.90% / 78.18%` | — | — |
+| 1-Layer Dual-View `L1` solo (`K=14k`, `l1_dual_14k_s42`) | `13,996` | `2.80 MB` | — | `77.62% / 79.96%` | — | — | — |
+| 1-Layer Dual-View baseline (`K=28k`, pure-TM JR) | `28,000` | `5.59 MB` | — | `78.96% / 80.90%` | — | — | — |
+| **Goal 2:** Equal-Size 2-Layer `L1(14k) + L2(14k)` (`--task pureg2`) | `27,996` | `5.58 MB` | `49.90%` | `80.68% / 82.94%` | — | — | — |
+| **Goal 3 v1:** `L1(14k) + L2(14k)` + `PureTM-ZCA 144ch` + `L1-drop 1/6` | `28,060` | `5.58 MB` | `60.42%` | `81.28% / 83.32%` | `81.00% / 82.96%` | — | — |
+| **Goal 3 v2 (Seed 42):** `98k PureGreedy2TM` (`L1 56k + L2 42k`, `548ch` L2 input) | **`97,998`** | **`19.48 MB`** | **`62.16%`** | `82.90% / 84.32%` | `83.46% / 84.98%` | **`82.10% / 83.25%`** | **`82.53% / 84.03%`** |
+
+- Seed 42 `98k` trained on 45,000 images (5k held out for val), `2846.4s` (`47.4 min`) on 8-core Ryzen 7 9800X3D, `1571.5 MB` Peak RSS. Log: [results/raw/pureg2_98k_s42.log](../results/raw/pureg2_98k_s42.log).
+- Train-centred accuracy subtracts a per-class mean vote offset computed strictly on 5,000 training samples (zero val/test leakage).
+
+### 2. 3-Rung Binary vs Ternary Kleene Ablation (`K=13,996`, Dual-View, CIFAR-10 VAL 5k, Seed 42)
+
+All 3 rungs use identical L0 encoders, 12-bin multi-scale heads, clauses, augmentations, and pure-TM `±1` JR (`20 TR + 10 JR-TM`, pre-fixed Ep 30):
+
+| Rung | CLI Flag | Input Logic | TA Design | Eval Rule | `TrainTA` RAM | Stripped Inf | Train Time | `VAL 1×` | `VAL 14×` | Δ vs Rung 1 |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| **1** | `--ablate-mode 1` | Binary `{-1,+1}` (`0% ⊥`) | 2 TAs `{x, ¬x}` | Strict AND (`mis=0`, grade `1`) | `26.12 MB` | `1.92 MB` | `186.1s` | `65.02%` | `68.86%` | baseline |
+| **2** | `--ablate-mode 2` | Binary `{-1,+1}` (`0% ⊥`) | 1 Signed TA | Graded `+1/−2` CSA | `13.06 MB` | `2.65 MB` | `298.3s` | `67.86%` | `68.84%` | `+2.84% / -0.02%` |
+| **3** | `--ablate-mode 0` | **Ternary `{-1, ⊥, +1}`** | **1 Signed TA** | **Graded `+1/0/−2` CSA** | **`13.06 MB`** | **`2.79 MB`** | **`210.5s`** | **`77.62%`** | **`79.26%`** | **`+12.60% / +10.40%`** |
+
+- **Rung 2 → Rung 3 (`+9.76% 1× / +10.42% 14×`, `1.42×` faster)** isolates Kleene `⊥` alone at identical TA memory and hyperparameters: collapsing `⊥ → -1` turns flat/ambiguous background pixels into confident `-1`s that flood clauses with `¬x` literals under Type I feedback.
+
+### 3. Controlled Top-Down Feedback Experiment (`L1 14k + L2 14k`, CIFAR-10 VAL 5k, Seed 42)
+
+Tested 4 arms with equal L2 update budgets (`results/raw/td_mode{0,1,2,3}_s42.log`):
+- `Greedy` (equal-budget): `80.48% / 82.92%` (`81.28% / 83.32%` continuous JR without TR reset)
+- `Control C` (direct supervised ZCA): `80.00% / 82.72%` (`-0.20%`)
+- `Arm A` (top-down → ZCA only, `td_prob=1/4`): `79.74% / 82.34%` (`-0.58%`)
+- `Arm B` (top-down → ZCA + L1 parts, `td_prob=1/4`): `80.04% / 82.42%` (`-0.50%`)
+- **Root cause:** `td_prob_den=4` caused `~204` updates/ZCA-clause/epoch (too fast for L2 to track; `L2_solo` collapsed `73% → 47.8%`), and running L2 TR after JR clamped `±512` JR weights back to `±128`.
+
+## Source Layout
 
 | Path | Responsibility |
 |---|---|
-| `src/main.cpp` | CLI entry point for vision/sparse training, evaluation, TTA, checkpointing, score merging, and benchmark instrumentation |
-| `src/utm_model.hpp` | `UnifiedVisionTM`: Dual-View multi-head vision model, Combined-Vote TR, Joint Refinement (JR) with equal-weight SWA, MAD class calibration, and TTA |
-| `src/utm_vision.hpp` | Integer image preprocessing, reflection-padded affine augmentation, AVX2 8-bin `Integral2D_8`, View 0 & View 1 ternary feature encoders, and AVX2 8×8 transposed `BitChannelPlane` |
-| `src/utm_conv_head.hpp` | Multi-scale convolutional heads (`coarse`, `mid`, `hires`, `hires2`, `pyr`, `k5`), spatial bin pooling, and head-level forward/backward dispatch |
-| `src/utm_clause_bank.hpp` | Bit-sliced ternary clause bank, bit-exact Harley-Seal CSA patch evaluation (`forward_csa`), optional approximate `--bit-mis` early-exit path, and zero-allocation Tsetlin Automaton (TA) updates |
-| `src/utm_sparse_tm.hpp` | `SparseFuzzyTM`: inverted-index ternary TM for high-dimensional sparse binary/ternary inputs (text, tabular) |
-| `src/utm_bench_diag.hpp` | Peak RSS measurement, per-head/per-view leave-one-out ablation diagnostics, Kleene-0 statistics, and JSON rule export |
-| `src/utm_datasets.hpp` | Binary `.utmi` (vision) and `.utms` (sparse) dataset loaders |
-| `src/utm_rng.hpp` | Deterministic per-sample / per-clause integer PRNG (thread-count independent) |
-| `src/utm_tensor.hpp` | Lightweight contiguous integer buffers |
-| `tests/test_utm.cpp` | Unit and bit-exactness verification tests (CSA equivalence, encoding, checkpoint round-trip, determinism) |
+| `src/main.cpp` | CLI entry point for `--task vision`, `sparse`, `purel1`, `pureg2`, `layered`, `zcadict`, `greedy2`, evaluation, TTA, checkpointing, and `--ablate-mode` |
+| `src/utm_model.hpp` | `UnifiedVisionTM`: 1-layer Dual-View (`60/40` V0+V1) multi-head vision TM, Combined-Vote TR, pure-TM `±1` JR (`--jr-tm 1`), equal-weight SWA, and TTA |
+| `src/utm_pure_greedy2.hpp` | `PureGreedy2TM` (`--task pureg2`): 2-layer pure-TM architecture — frozen Dual-View L1 + calibrated `L1PartExtractor` + `PureTM-ZCA` + spatial class-evidence + L2 CSA conv heads + skip connection + optional top-down feedback (`--td-mode`) |
+| `src/utm_pure_l1.hpp` | `PureZCAPixelEncoder`, `PureTMCompetitiveL1` (unsupervised/competitive dual-tau ZCA clauses via TA feedback, zero k-means/PCA), and `run_l1_trit_and_linear_probe` (trit-balance + 21-bin linear probe gate) |
+| `src/utm_pure_layered.hpp` | `PureTMLayeredModel` (`--task purel1`): end-to-end pure-TM ZCA L1 + L2 without hand-crafted HOG |
+| `src/utm_zca.hpp` | Train-only ZCA whitening preprocessing and local contrast normalization (fixed preprocessing computed once on train split) |
+| `src/utm_clause_bank.hpp` | Signed 1-TA ternary clause bank, bit-exact Harley-Seal CSA (`forward_csa`), calibrated custom-threshold CSA trit-mask extraction, bounded-mismatch `--bit-mis`, and optional classic 2-TA mode (`classic_2ta`) for ablation |
+| `src/utm_conv_head.hpp` | Multi-scale convolutional heads (`hires`, `hires2`, `mid`, `coarse`, `wide`, `pyr`, `k5`), 12-bin spatial pooling, and `FlatPyrHeadTM` |
+| `src/utm_vision.hpp` | Integer image preprocessing, reflection-padded affine augmentation, AVX2 8-bin `Integral2D_8`, View 0 & View 1 ternary encoders, and AVX2 8×8 transposed `BitChannelPlane` |
+| `src/utm_sparse_tm.hpp` | `SparseFuzzyTM`: inverted-index ternary TM for high-dimensional sparse inputs (IMDb, Amazon Sales) |
+| `src/utm_bench_diag.hpp` | Peak RSS measurement, per-head/per-view leave-one-out diagnostics, Kleene-0 stats, and JSON rule export |
+| `src/utm_zca_dict.hpp`, `src/utm_zca_dict_model.hpp`, `src/utm_greedy2.hpp`, `src/utm_layered_model.hpp` | Reference baselines (`[NON-TM K-MEANS REF]` and earlier prototypes kept strictly for comparison) |
+| `tests/test_utm.cpp` | Unit tests covering Kleene-0 no-op, subspace routing, bit-exact AVX2/CSA, sparse TM, layered/greedy2 trit extraction, and classic 2-TA / binary-input ablation invariants |
 | `build.ps1` | Windows MSVC 2022 build script (`/arch:AVX2` default, `-Avx512` optional) |
-| `scripts/prepare_all_data.py` | Downloads and converts all 8 benchmark datasets into `unified_tm/data/` (`.utmi` / `.utms`) |
-| `scripts/bench_runner.py` | 3-seed leak-free benchmark harness and `results/BENCHMARK_REPORT.md` generator |
+| `scripts/prepare_all_data.py` | Downloads and converts datasets into `unified_tm/data/` (`.utmi` / `.utms`, gitignored) |
+| `scripts/bench_runner.py` | Multi-dataset 3-seed leak-free benchmark harness |
 
 ## Build & Verify
 
 ### Windows (MSVC 2022 + OpenMP LLVM)
 ```powershell
-.\unified_tm\build.ps1
+powershell -ExecutionPolicy Bypass -File .\unified_tm\build.ps1
 .\unified_tm\build\test_utm.exe
 ```
+*(Never run `build.ps1` while `utm.exe` is running; Windows locks the executable.)*
 
 ### Linux / macOS (`g++` or `clang++` with AVX2 + OpenMP)
 ```bash
@@ -38,51 +81,46 @@ g++ -O3 -march=native -std=c++17 -fopenmp -Iunified_tm/src \
     unified_tm/tests/test_utm.cpp -o unified_tm/build/test_utm
 ./unified_tm/build/test_utm
 ```
-Note: `utm_vision.hpp` and `utm_clause_bank.hpp` use AVX2 intrinsics (`<immintrin.h>`); compile with `-mavx2` (or `-march=native` on x86-64).
 
-## Datasets & Running Benchmarks
+## Key Reproducible Commands
 
-1. Prepare all datasets (gitignored under `unified_tm/data/`):
-   ```bash
-   python unified_tm/scripts/prepare_all_data.py
-   ```
-   Generates `.utmi` / `.utms` files for MNIST, Kuzushiji-MNIST, Fashion-MNIST, IMDb Sentiment, Amazon Sales (20% noise, clean-test & noisy-test splits), CIFAR-10, CIFAR-100, and Tiny-ImageNet-200.
+Prepare CIFAR-10 (and other benchmark datasets under gitignored `unified_tm/data/`):
+```bash
+python unified_tm/scripts/prepare_all_data.py
+```
 
-2. Run the 3-seed leak-free benchmark suite (seeds `42, 101, 202`, held-out validation split, test evaluated once at pre-fixed final round via `--final-only 1`):
-   ```bash
-   python unified_tm/scripts/bench_runner.py --repro
-   python unified_tm/scripts/bench_runner.py --datasets mnist kmnist fmnist imdb amazon_clean amazon_noisy cifar10 cifar100 tiny_imagenet
-   ```
-   Full results, per-category metric tables, and raw logs/scores live in `results/BENCHMARK_REPORT.md` and `results/raw/`. Checkpoints are written to `unified_tm/build/bench_ckpts/` (gitignored; bit-identically reproducible from the logged configs).
+### 1. Reproduce `98k PureGreedy2TM` (`84.03%` CIFAR-10 Test, Seed 42) or Run Seeds `101, 202`
+```powershell
+$base = "--task pureg2 --train .\unified_tm\data\cifar10\train.utmi --test .\unified_tm\data\cifar10\test.utmi --val-split 5000 --final-only 1 --view 2 --k5 1 --clauses 56000 --T 10400 --jt-margin 52000 --S 128 --max-inc 40 --drop-den 4 --neg-hard 75 --max-shift 3 --cutout 8 --epochs 22 --jr-epochs 12 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --l2-parts 320 --l1-pos-pct 18 --l1-neg-pct 45 --g2-cls-map 1 --g2-add-zca 96 --g2-l1-drop-den 6 --l2-clauses 42000 --l2-T 7800 --l2-jt-margin 88000 --l2-cutout 4 --l2-epochs 18 --l2-solo-jr 4 --l2-jr-epochs 14 --l1-skip-num 1 --l1-skip-den 1 --tta 14 --threads 8"
+# Run seed 42 (or loop 101, 202 to complete the 3-seed test mean ± std):
+.\unified_tm\build\utm.exe $base.Split() --seed 42 --save-val-scores .\results\raw\pureg2_98k_s42_val_tta.bin --save-scores .\results\raw\pureg2_98k_s42_test_tta.bin
+```
 
-## Architecture Overview
+### 2. Reproduce the 3-Rung Binary vs Ternary Ablation (`~10 min` total)
+```powershell
+$base = "--task vision --train .\unified_tm\data\cifar10\train.utmi --test .\unified_tm\data\cifar10\test.utmi --val-split 5000 --view 2 --k5 1 --clauses 14000 --T 2600 --jt-margin 13000 --S 128 --max-inc 40 --drop-den 4 --neg-hard 75 --cutout 6 --epochs 20 --jr-epochs 10 --jr-tm 1 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --tta 14 --threads 8 --seed 42"
+foreach ($m in 1, 2, 0) {
+    iex ".\unified_tm\build\utm.exe $base --ablate-mode $m" | Tee-Object -FilePath ".\results\raw\ablate_bin_vs_tern_m${m}_s42.log"
+}
+```
 
-### Vision (`UnifiedVisionTM`)
-- **Ternary Feature Encoding (`{0, ⊥, 1}`):** Dual-thresholding maps continuous gradient/color/texture responses into explicit true (`1`), false (`0`), and dead-zone unknown (`⊥`, Kleene-0). Stored as two bitplanes (`pos`, `neg`) transposed via AVX2 8×8 bit-transpose into `BitChannelPlane` (`uint64_t` spatial masks per channel).
-- **Dual-View Single Model (`--view 2 --k5 1`):** Combines View 0 (60% of clauses: multi-scale HOG, opponent color, tone/intensity) and View 1 (40% of clauses: fine `2×2` local texture, Gabor/edge orientation, chromatic contrast) inside a single shared-vote model across 6 spatial head scales (`coarse`, `mid`, `hires`, `hires2`, `pyr`, `k5`), pooled into 12 spatial bins (`1×1` + `2×2` + `3×3` or `2×2` + `4×2` grid depending on preset).
-- **Graded Kleene Clause Evaluation:** Each clause evaluates included literals against every patch using Kleene scoring (`+1` match, `0` unknown, `-2` mismatch). Exact evaluation uses bit-sliced Harley-Seal Carry-Save Adders (`forward_csa`), processing 64 patches in parallel per word with zero floating-point operations.
-- **Two-Phase Training:**
-  1. **Tsetlin Refinement (TR) with Combined-Vote Feedback (`--comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5`):** Clauses start with per-view feedback to specialize quickly, then transition at epoch 5 to 75% combined-vote feedback across both views so View 0 and View 1 cover each other's residual errors.
-  2. **Joint Refinement (JR) with Equal-Weight SWA (`--w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8`):** Freezes clause literals and refines integer spatial-bin class weights (`int8`/`int16` clamped to `[-512, 512]` before quantization) with `1/8` clause dropout and equal-weight Stochastic Weight Averaging across JR rounds, plus MAD class calibration.
+### 3. Reproduce Goal 1 PureTM-L1 (Zero HOG / Zero k-means)
+```powershell
+.\unified_tm\build\utm.exe --task purel1 --train .\unified_tm\data\cifar10\train.utmi --test .\unified_tm\data\cifar10\test.utmi --val-split 5000 --l1-p1 4 --l1-m1 128 --dual-tau 1 --tau 45 --tau2 175 --l1-mis 1 --clauses 28000 --T 5200 --jt-margin 26000 --epochs 18 --jr-epochs 12 --jr-tm 1 --w-max-jr 512 --jr-swa-mode 1 --jr-drop-den 8 --comb-tr-ep 5 --comb-tr-pct 75 --comb-tr-mult 5 --tta 14 --threads 8 --seed 42
+```
 
-### Sparse Text / Tabular (`SparseFuzzyTM`)
-- Evaluates high-dimensional sparse inputs (`D = 2,754` to `65,535`) via an inverted index over active features only (`avg_nnz ≈ 3–180`), yielding >1M docs/s throughput on CPU while preserving exact Kleene-0 sparsity (`>99.7%` unknown/absent features).
+## Verified Lessons & Pitfalls (Do Not Repeat)
 
-## Key Engineering & Ablation Findings
+- **Always run the Pre-L2 Trit-Balance + Linear Probe Gate before training L2:** Uncalibrated L1 clause outputs collapse to `~98%` `-1`; `L1PartExtractor` calibrates per-clause `(thr_hi, thr_lo)` on train-only shifted CSA scores (`eval_clause_csa_shifted_scores_256`) to target `~18% (+1) / ~45% (-1) / ~37% (⊥)`.
+- **Keep View 1 orthogonal to View 0:** Duplicating Max-RGB HOG and absolute tone in View 1 ("View 1 v2") lost `-1.30%` on CIFAR-10 val due to reduced inter-view diversity.
+- **Avoid `--bit-mis 0` for maximum accuracy:** Approximate 0-mismatch early exit is `2.8×` faster and `21%` smaller, but loses `-1.06%` `1×` / `-0.66%` TTA vs bit-exact Harley-Seal CSA (`--bit-mis -1`, default).
+- **Checkpoint loading:** `--load` / `--l1-load` requires matching `--preset`, `--clauses`, `--view`, and `--k5` flags.
+- **Full experiment log:** Every run, ablation, and diagnostic is recorded chronologically in [../experiments.md](../experiments.md).
 
-### Verified Wins (Active in Default Config)
-- **Single Dual-View (`60/40`) > Separate Ensemble:** Jointly training View 0 + View 1 in one shared-vote model (`K=56k`, `11.18 MB`) outperforms independently trained single-view models and matches/beats post-hoc score ensembles (`80.62%` `1×` / `82.23%` `14×` TTA on CIFAR-10 single run).
-- **Combined-Vote TR + Equal-Weight JR-SWA:** Switching from independent view TR to 75% combined-vote TR at epoch 5, paired with equal-weight SWA (`--jr-swa-mode 1`), `w_max_jr=512`, and `1/8` JR clause drop, gave consistent `+0.5%` to `+1.0%` validation gains without extra memory.
-- **Bit-Exact Harley-Seal CSA + AVX2 `BitChannelPlane` + `Integral2D_8`:** Delivered a `2.1×` end-to-end training speedup (`28s/ep` at `K=56k` on 8-core Ryzen 7 9800X3D) verified 100% bit-exact (`0 / 107,520` vote mismatches vs scalar reference).
-- **Reflection Border Padding:** Eliminates artificial edge gradients during shift/rotation augmentation.
+## Next Steps for a Fresh Session
 
-### Tested & Reverted / Disabled (Avoid Repeating)
-- **View 1 v2 (redundant HOG/tone features):** Lost `-1.30%` on CIFAR-10 `val-split 5000` (`78.46% / 79.66%` vs `79.46% / 80.96%`) because duplicating View 0's Max-RGB HOG and absolute tone reduced inter-view diversity. Keep View 1 orthogonal to View 0.
-- **Approximate Two-Stage Early-Exit (`--bit-mis 0`):** `2.8×` faster and `21%` smaller, but loses `-1.06%` `1×` / `-0.66%` TTA on CIFAR-10 compared to bit-exact CSA (`--bit-mis -1`, default). Kept as an opt-in CLI flag for ultra-low-latency regimes only.
-- **Checkpoint Loading Gotcha:** `--load <path>` requires passing the exact same `--preset`, `--clauses`, `--view`, and `--k5` flags used during training.
-
-## Open Research Directions
-1. **Hypervector + Prototype-Automata Backend:** Replace `clause × bin × class` integer weight tables (~half of stripped model bytes) with seed-generated ternary hypervectors (`clause ⊗ region` binding + majority-vote bundling with `0` ties) and 3-action (`+1 / 0 / -1`) Tsetlin prototype automata per class.
-2. **MDL Pruning:** Replace manual `--drop-den` / `--max-inc` / margin heuristics with Minimum Description Length literal and clause pruning.
-3. **Self-Supervised Learned View:** Train a lightweight local ternary predicate layer (masked-patch prediction) as a complementary View 2 alongside hand-crafted View 0 / View 1.
-4. **Hardware / Embedded Inference:** The pure-integer stripped representation (`int8` weights + sparse ternary literal lists) ports directly to 8-bit/32-bit MCUs and retro hardware without floats or SIMD.
+1. **Complete 3-seed confirmation on `98k PureGreedy2TM`:** Run seeds `101` and `202` with the exact command above (`~47 min` each) to report `mean ± std` on untouched CIFAR-10 test (`Seed 42` is `82.53% 1× / 84.03% 14×` train-centred; `82.10% / 83.25%` raw), plus optionally train on all `50,000` training images (`--val-split 0`) after 3-seed validation confirmation.
+2. **Optimize final TTA eval in `pureg2` (`main.cpp` lines 998–1018):** Currently runs `14×` TTA twice per split (once raw, once train-centred); computing both from one TTA score buffer halves final eval time (`~11.5 min → ~5.5 min`).
+3. **Multi-seed Binary vs Ternary ablation (`seeds 101, 202` + tuned `S/T` for Rung 1):** Confirm the `+10–12%` Kleene `⊥` win across 3 seeds and test whether tuning `S/T` narrows Rung 1's gap.
+4. **Gentle Top-Down Feedback (if revisited):** Reduce step size by `16×` (`--td-prob-den 64`) and run alternating cycles *before* continuous Joint JR so `±512` JR weights are never reset back to `±128`.
+5. **Cross-dataset suite & paper artifacts:** Run `scripts/bench_runner.py` across MNIST, K-MNIST, Fashion-MNIST, IMDb, Amazon Sales (20% noise), CIFAR-100, and Tiny-ImageNet-200.

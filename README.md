@@ -1,4 +1,23 @@
-# Deep Ternary Tsetlin Machine (DTTM)
+# Ternary Tsetlin Machine (`unified_tm`)
+
+> **Active Engine:** All current development, pure-TM 2-layer models, ablations, and benchmarks live in **[`unified_tm/`](unified_tm/README.md)** (with the full chronological experiment log in **[`experiments.md`](experiments.md)**). The legacy v1–v6 CIFAR-10 prototype (`src/`) is preserved below for historical reference.
+
+## Current Verified Highlights (`unified_tm/`)
+
+- **Pure-Integer Kleene Ternary TM (`{-1, 0=⊥, +1}`):** Signed 1-TA per feature (`0.5×` TA RAM vs classic 2-TA), bit-exact Harley-Seal CSA evaluation, Combined-Vote TR, and stochastic `±1` pure-Tsetlin JR (`--jr-tm 1`, zero k-means/PCA/backprop in the main path).
+- **CIFAR-10 2-Layer Pure-TM (`98k PureGreedy2TM`, `19.48 MB` stripped, Seed 42, trained on 45k / 5k val, pre-fixed final round Ep 36):**
+  - **Untouched 10k Test:** **`82.53%` `1×` / `84.03%` `14×` TTA** (train-only centred; raw: `82.10%` `1×` / `83.25%` `14×`)
+  - **Held-out 5k Val:** `83.46%` `1×` / `84.98%` `14×` TTA (raw: `82.90%` `1×` / `84.32%` `14×`)
+  - Equal-size 2-layer win (`28k`, `5.58 MB`): **`80.68% / 82.94%`** val vs `78.96% / 80.90%` 1-layer baseline (`+1.72% / +2.04%`).
+- **3-Rung Binary vs Ternary Ablation (`K=14k` Dual-View, CIFAR-10 Val 5k, Seed 42):**
+  - Classic Binary 2-TA CoTM (`26.12 MB` TA): `65.02%` `1×` / `68.86%` `14×`
+  - Binary Inputs + Signed 1-TA + Graded CSA (`13.06 MB` TA): `67.86%` `1×` / `68.84%` `14×`
+  - **Full Ternary Kleene TM (`13.06 MB` TA):** **`77.62%` `1×` / `79.26%` `14×`** (`+12.60% / +10.40%` over Classic 2-TA at `0.5×` TA RAM; `+9.76% / +10.42%` from Kleene `⊥` alone)
+- **Quick Start:** See [`unified_tm/README.md`](unified_tm/README.md) for build steps, exact CLI commands (including running seeds `101` & `202` for 3-seed confirmation), source layout, pitfalls, and next steps.
+
+---
+
+## Legacy Archive: Deep Ternary Tsetlin Machine (DTTM v1–v6, `src/`)
 
 A native **pure-integer C++17 (AVX2 + OpenMP)** Deep Ternary Tsetlin Machine built from scratch for CIFAR-10 — **zero floating-point math in training, inference, SWA, TTA, or ensembling**, zero neural-network backprop, and zero external ML libraries.
 

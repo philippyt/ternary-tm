@@ -48,6 +48,58 @@ struct TernaryClauseBank {
     std::vector<uint16_t> inc_count; // [K]
     std::vector<uint16_t> flat_lits; // [K * lit_cap] active literals: (global_f << 1) | is_neg
 
+    // Optional Classic Binary 2-TA mode (ablation baseline: 2 independent TAs per feature {x, ~x}!)
+    bool classic_2ta = false;
+    std::vector<int8_t> states_2ta;   // [2 * sum_k sub_len[k]]: idx = 2*(base+j) + is_neg
+    std::vector<int16_t> lit_pos_2ta; // [2 * sum_k sub_len[k]]: position in flat_lits[k], or -1
+
+    void enable_classic_2ta(FastRNG& rng, int init_radius = 12) {
+        classic_2ta = true;
+        const size_t tot = states.size();
+        states_2ta.assign(tot * 2, 0);
+        lit_pos_2ta.assign(tot * 2, -1);
+        inc_count.assign(K, 0);
+        flat_lits.assign(static_cast<size_t>(K) * lit_cap, 0);
+        int rad = std::clamp(init_radius, 0, static_cast<int>(INC_THRESH) - 1);
+        uint32_t span = static_cast<uint32_t>(rad + 1);
+        for (size_t i = 0; i < tot * 2; ++i) {
+            states_2ta[i] = static_cast<int8_t>(rng.bounded(span)); // Excluded [0..rad], threshold = INC_THRESH (16)
+        }
+    }
+
+    inline void set_state_2ta(int k, int local_j, int is_neg, int8_t new_s) {
+        const size_t idx2 = (state_base[k] + static_cast<size_t>(local_j)) * 2ULL + static_cast<size_t>(is_neg);
+        const int8_t old_s = states_2ta[idx2];
+        states_2ta[idx2] = new_s;
+        const bool was_inc = (old_s >= INC_THRESH);
+        const bool now_inc = (new_s >= INC_THRESH);
+        if (was_inc == now_inc) return;
+        uint16_t* lits = clause_lits_ptr(k);
+        uint16_t& cnt = inc_count[k];
+        if (was_inc && !now_inc) {
+            int16_t pos = lit_pos_2ta[idx2];
+            if (pos >= 0) {
+                uint16_t last_idx = static_cast<uint16_t>(cnt - 1);
+                if (static_cast<uint16_t>(pos) != last_idx) {
+                    uint16_t moved = lits[last_idx];
+                    lits[pos] = moved;
+                    int moved_j = static_cast<int>(moved >> 1) - sub_off[k];
+                    int moved_neg = static_cast<int>(moved & 1U);
+                    lit_pos_2ta[(state_base[k] + static_cast<size_t>(moved_j)) * 2ULL + static_cast<size_t>(moved_neg)] = pos;
+                }
+                --cnt;
+                lit_pos_2ta[idx2] = -1;
+            }
+        } else if (!was_inc && now_inc) {
+            if (static_cast<int>(cnt) < lit_cap) {
+                lit_pos_2ta[idx2] = static_cast<int16_t>(cnt);
+                lits[cnt++] = static_cast<uint16_t>((static_cast<uint32_t>(sub_off[k] + local_j) << 1) | static_cast<uint32_t>(is_neg));
+            } else {
+                states_2ta[idx2] = static_cast<int8_t>(INC_THRESH - 1);
+            }
+        }
+    }
+
     static inline uint8_t state_to_arm(int8_t s) {
         if (s >= INC_THRESH) return ARM_POS;
         if (s <= -INC_THRESH) return ARM_NEG;
@@ -144,6 +196,18 @@ struct TernaryClauseBank {
     }
 
     void reset_clause(int k, FastRNG& rng, int init_radius = 12) {
+        if (classic_2ta) {
+            size_t base2 = state_base[k] * 2ULL;
+            int len2 = sub_len[k] * 2;
+            int rad = std::clamp(init_radius, 0, static_cast<int>(INC_THRESH) - 1);
+            uint32_t span = static_cast<uint32_t>(rad + 1);
+            for (int j = 0; j < len2; ++j) {
+                states_2ta[base2 + static_cast<size_t>(j)] = static_cast<int8_t>(rng.bounded(span));
+                lit_pos_2ta[base2 + static_cast<size_t>(j)] = -1;
+            }
+            inc_count[k] = 0;
+            return;
+        }
         int8_t* st = states.data() + state_base[k];
         int16_t* lp = lit_pos.data() + state_base[k];
         int len = sub_len[k];
@@ -1111,8 +1175,70 @@ struct TernaryClauseBank {
         }
     }
 
+    // Classic Binary 2-TA Type I & II feedback (Granmo 2018: 2 independent automata per feature {x, ~x})
+    inline void feedback_type1_2ta(int k, uint8_t fired, const int8_t* z_full, FastRNG& rng) {
+        const int off = sub_off[k];
+        const int len = sub_len[k];
+        const size_t base2 = state_base[k] * 2ULL;
+        const uint32_t skip_mask = (spec_den >= 2) ? (2U * spec_den - 1U) : 1U;
+        if (!fired) {
+            for (int j = static_cast<int>(rng.next_u32() & skip_mask);
+                 j < len;
+                 j += 1 + static_cast<int>(rng.next_u32() & skip_mask)) {
+                int8_t sp = states_2ta[base2 + static_cast<size_t>(j) * 2ULL];
+                int8_t sn = states_2ta[base2 + static_cast<size_t>(j) * 2ULL + 1ULL];
+                if (sp > MIN_STATE) set_state_2ta(k, j, 0, static_cast<int8_t>(sp - 1));
+                if (sn > MIN_STATE) set_state_2ta(k, j, 1, static_cast<int8_t>(sn - 1));
+            }
+            return;
+        }
+        const int8_t* z_vec = z_full + off;
+        for (int j = 0; j < len; ++j) {
+            int8_t zv = z_vec[j];
+            if (zv == 0) continue;
+            int mat_neg = (zv < 0) ? 1 : 0;
+            size_t idx = base2 + static_cast<size_t>(j) * 2ULL + static_cast<size_t>(mat_neg);
+            int8_t s = states_2ta[idx];
+            if (s < MAX_STATE) {
+                if (s == INC_THRESH - 1 && max_included > 0 && inc_count[k] >= max_included) continue;
+                set_state_2ta(k, j, mat_neg, static_cast<int8_t>(s + 1));
+            }
+        }
+        for (int j = static_cast<int>(rng.next_u32() & skip_mask);
+             j < len;
+             j += 1 + static_cast<int>(rng.next_u32() & skip_mask)) {
+            int8_t zv = z_vec[j];
+            if (zv == 0) continue;
+            int opp_neg = (zv > 0) ? 1 : 0;
+            size_t idx = base2 + static_cast<size_t>(j) * 2ULL + static_cast<size_t>(opp_neg);
+            int8_t s = states_2ta[idx];
+            if (s > MIN_STATE) set_state_2ta(k, j, opp_neg, static_cast<int8_t>(s - 1));
+        }
+    }
+
+    inline void feedback_type2_2ta(int k, const int8_t* z_full, FastRNG& /*rng*/) {
+        const int budget2 = (max_included > 0) ? (max_included + 2) : 0;
+        if (budget2 > 0 && inc_count[k] >= budget2) return;
+        const int off = sub_off[k];
+        const int len = sub_len[k];
+        const size_t base2 = state_base[k] * 2ULL;
+        const int8_t* z_vec = z_full + off;
+        for (int j = 0; j < len; ++j) {
+            int8_t zv = z_vec[j];
+            if (zv == 0) continue;
+            int blk_neg = (zv > 0) ? 1 : 0; // if x==+1, block with ~x; if x==-1, block with x
+            size_t idx = base2 + static_cast<size_t>(j) * 2ULL + static_cast<size_t>(blk_neg);
+            int8_t s = states_2ta[idx];
+            if (s < INC_THRESH) {
+                if (s == INC_THRESH - 1 && budget2 > 0 && inc_count[k] >= budget2) continue;
+                set_state_2ta(k, j, blk_neg, static_cast<int8_t>(s + 1));
+            }
+        }
+    }
+
     // AVX2 32-Byte SIMD Type I feedback over clause k's contiguous subspace [sub_off, sub_off + sub_len)
     inline void feedback_type1_avx2(int k, uint8_t fired, const int8_t* z_full, FastRNG& rng) {
+        if (classic_2ta) { feedback_type1_2ta(k, fired, z_full, rng); return; }
         const int off = sub_off[k];
         const int len = sub_len[k];
         int8_t* st = states.data() + state_base[k];
@@ -1213,6 +1339,7 @@ struct TernaryClauseBank {
 
     // AVX2 32-Byte SIMD Type II feedback over clause k's contiguous subspace
     inline void feedback_type2_avx2(int k, const int8_t* z_full, FastRNG& rng) {
+        if (classic_2ta) { feedback_type2_2ta(k, z_full, rng); return; }
         const int budget2 = (max_included > 0) ? (max_included + 2) : 0;
         if (budget2 > 0 && inc_count[k] >= budget2) return;
 
@@ -1291,7 +1418,7 @@ struct TernaryClauseBank {
         }
     }
 
-    size_t train_state_bytes() const { return states.size(); }
+    size_t train_state_bytes() const { return classic_2ta ? states_2ta.size() : states.size(); }
 
     size_t active_literal_count() const {
         size_t tot = 0;
