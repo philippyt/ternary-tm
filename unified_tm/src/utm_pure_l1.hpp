@@ -447,6 +447,260 @@ struct PureTMCompetitiveL1 {
         sync_clause(m);
     }
 
+    void type2_update(int m, const TernaryPatch128& tp, bool flip_ac, FastRNG& rng) {
+        const int D = D_feat;
+        const int n_ac = dual_tau ? (2 * zca.D_ac) : zca.D_ac;
+        int8_t* st = ta.data() + static_cast<size_t>(m) * D;
+        int cur_inc = static_cast<int>(n_inc[m]);
+        for (int j = 0; j < D; ++j) {
+            int x = get_trit(tp, j);
+            if (x == 0) continue;
+            if (flip_ac && j < n_ac) x = -x;
+            int s = static_cast<int>(st[j]);
+            if (x > 0) {
+                if (s >= INC_THRESH) {
+                    if (rng.bounded(2U) == 0) st[j] = static_cast<int8_t>(s - 1);
+                } else if (s > -INC_THRESH && cur_inc < max_inc_l1 && rng.bounded(static_cast<uint32_t>(S_l1)) == 0) {
+                    int ns = s - 1; st[j] = static_cast<int8_t>(ns); if (ns <= -INC_THRESH) ++cur_inc;
+                }
+            } else {
+                if (s <= -INC_THRESH) {
+                    if (rng.bounded(2U) == 0) st[j] = static_cast<int8_t>(s + 1);
+                } else if (s < INC_THRESH && cur_inc < max_inc_l1 && rng.bounded(static_cast<uint32_t>(S_l1)) == 0) {
+                    int ns = s + 1; st[j] = static_cast<int8_t>(ns); if (ns >= INC_THRESH) ++cur_inc;
+                }
+            }
+        }
+        sync_clause(m);
+    }
+
+    int last_pos_pct = 15;
+    int last_neg_pct = 47;
+
+    // Re-calibrate per-channel 2x2 Kleene OR-pool thresholds strictly on train_indices (< 0.3s!)
+    void recalibrate_thresholds(const std::vector<Image>& imgs, const std::vector<int>& train_indices,
+                                int pos_pct, int neg_pct, FastRNG& rng) {
+        last_pos_pct = pos_pct;
+        last_neg_pct = neg_pct;
+        const int n_tr = static_cast<int>(train_indices.size());
+        const int n_cal = std::min(n_tr, 1200);
+        std::vector<int> cal_idx(n_cal);
+        for (int i = 0; i < n_cal; ++i) cal_idx[i] = train_indices[rng.bounded(static_cast<uint32_t>(n_tr))];
+        constexpr int H_OFF = 256, H_BINS = 513;
+        std::vector<int64_t> hp(static_cast<size_t>(M) * H_BINS, 0), hn(static_cast<size_t>(M) * H_BINS, 0);
+
+        const bool fast_sym = ac_only_mode && (mis_pen == 1);
+        #pragma omp parallel
+        {
+            std::vector<int64_t> lhp(static_cast<size_t>(M) * H_BINS, 0), lhn(static_cast<size_t>(M) * H_BINS, 0);
+            std::vector<TernaryPatch128> grid;
+            #pragma omp for schedule(static)
+            for (int ci = 0; ci < n_cal; ++ci) {
+                const Image& im = imgs[cal_idx[ci]];
+                encode_patches(im, grid);
+                const int H2 = im.H / 2, W2 = im.W / 2;
+                for (int by = 0; by < H2; ++by) {
+                    int y0 = by * 2, y1 = y0 + 1;
+                    for (int bx = 0; bx < W2; ++bx) {
+                        int x0 = bx * 2, x1 = x0 + 1;
+                        TernaryPatch128 p00 = grid[static_cast<size_t>(y0) * im.W + x0];
+                        TernaryPatch128 p01 = grid[static_cast<size_t>(y0) * im.W + x1];
+                        TernaryPatch128 p10 = grid[static_cast<size_t>(y1) * im.W + x0];
+                        TernaryPatch128 p11 = grid[static_cast<size_t>(y1) * im.W + x1];
+                        for (int m = 0; m < M; ++m) {
+                            int s00 = eval_pos(m, p00), s01 = eval_pos(m, p01);
+                            int s10 = eval_pos(m, p10), s11 = eval_pos(m, p11);
+                            int mxp = std::max({s00, s01, s10, s11});
+                            ++lhp[static_cast<size_t>(m) * H_BINS + std::clamp(mxp + H_OFF, 0, H_BINS - 1)];
+                            if (twin_pol) {
+                                int mxn = fast_sym ? -std::min({s00, s01, s10, s11})
+                                                   : std::max({eval_neg_twin(m, p00), eval_neg_twin(m, p01), eval_neg_twin(m, p10), eval_neg_twin(m, p11)});
+                                ++lhn[static_cast<size_t>(m) * H_BINS + std::clamp(mxn + H_OFF, 0, H_BINS - 1)];
+                            }
+                        }
+                    }
+                }
+            }
+            #pragma omp critical
+            {
+                for (size_t i = 0; i < hp.size(); ++i) { hp[i] += lhp[i]; hn[i] += lhn[i]; }
+            }
+        }
+        auto calib_vec = [&](const std::vector<int64_t>& hist, std::vector<int16_t>& tlo, std::vector<int16_t>& thi) {
+            for (int m = 0; m < M; ++m) {
+                const int64_t* hr = hist.data() + static_cast<size_t>(m) * H_BINS;
+                int64_t tot = 0;
+                int min_b = H_BINS - 1, max_b = 0;
+                for (int b = 0; b < H_BINS; ++b) {
+                    tot += hr[b];
+                    if (hr[b] > 0) { if (b < min_b) min_b = b; if (b > max_b) max_b = b; }
+                }
+                int64_t ql = (tot * neg_pct) / 100, qh = (tot * (100 - pos_pct)) / 100, acc = 0;
+                int vlo = min_b - H_OFF, vhi = max_b - H_OFF;
+                bool gl = false, gh = false;
+                for (int b = min_b; b <= max_b; ++b) {
+                    acc += hr[b];
+                    if (!gl && acc >= ql) { vlo = b - H_OFF; gl = true; }
+                    if (!gh && acc >= qh) { vhi = b - H_OFF; gh = true; break; }
+                }
+                if (max_b > min_b) {
+                    if (vhi <= min_b - H_OFF) vhi = min_b - H_OFF + 1;
+                    if (vhi <= vlo) {
+                        if (vlo > min_b - H_OFF) vlo = vhi - 1;
+                        else vhi = std::min(max_b - H_OFF, vlo + 1);
+                    }
+                }
+                tlo[m] = static_cast<int16_t>(vlo); thi[m] = static_cast<int16_t>(vhi);
+            }
+        };
+        calib_vec(hp, thr_lo_p, thr_hi_p);
+        if (twin_pol) calib_vec(hn, thr_lo_n, thr_hi_n);
+    }
+
+    // Control C: Direct Supervised Pure-Tsetlin refinement of ZCA clauses on train class labels (NO L2 top-down!).
+    // Trains a temporary 21-bin pure-Tsetlin ±1 readout over the 2*M ZCA channels and sends Type I/II directly to ZCA clauses.
+    void fit_supervised_refine(const std::vector<Image>& imgs, const std::vector<int>& train_indices,
+                               int num_classes, int n_epochs, int td_prob_den, FastRNG& rng) {
+        constexpr int N_BINS = 21;
+        const int n_ch = twin_pol ? (2 * M) : M;
+        const int F = n_ch * N_BINS;
+        const int C_PAD = (num_classes + 15) & ~15;
+        std::vector<int16_t> W(static_cast<size_t>(F) * C_PAD, 0);
+        std::vector<int32_t> bias(num_classes, 0);
+        const int T_p = std::max(2000, F * 2);
+        const uint32_t p_den = static_cast<uint32_t>(2 * T_p);
+        const int n_tr = static_cast<int>(train_indices.size());
+        std::vector<int> ord = train_indices;
+        const bool fast_sym = ac_only_mode && (mis_pen == 1);
+
+        std::vector<TernaryPatch128> pbuf;
+        std::vector<uint8_t> bins(F);
+        std::vector<int> best_score(n_ch), best_pix(n_ch), best_bin(n_ch);
+        std::vector<int> sc(num_classes);
+
+        for (int ep = 1; ep <= n_epochs; ++ep) {
+            for (int i = n_tr - 1; i > 0; --i)
+                std::swap(ord[i], ord[rng.bounded(static_cast<uint32_t>(i + 1))]);
+            int ok = 0;
+            for (int ii = 0; ii < n_tr; ++ii) {
+                const Image& im = imgs[ord[ii]];
+                const int tl = im.label;
+                const int H = im.H, W_im = im.W, H2 = H / 2, W2 = W_im / 2;
+                encode_patches(im, pbuf);
+                std::fill(bins.begin(), bins.end(), uint8_t{0});
+                std::fill(best_score.begin(), best_score.end(), -999999);
+                std::fill(best_pix.begin(), best_pix.end(), 0);
+                std::fill(best_bin.begin(), best_bin.end(), 20);
+
+                for (int by = 0; by < H2; ++by) {
+                    int y0 = by * 2, y1 = y0 + 1;
+                    int gy4 = std::min(3, (by * 4) / H2), gy2 = std::min(1, (by * 2) / H2);
+                    for (int bx = 0; bx < W2; ++bx) {
+                        int x0 = bx * 2, x1 = x0 + 1;
+                        int gx4 = std::min(3, (bx * 4) / W2), gx2 = std::min(1, (bx * 2) / W2);
+                        int b4 = gy4 * 4 + gx4, b2 = 16 + gy2 * 2 + gx2;
+                        int pix[4] = {y0 * W_im + x0, y0 * W_im + x1, y1 * W_im + x0, y1 * W_im + x1};
+                        for (int m = 0; m < M; ++m) {
+                            int s[4] = {eval_pos(m, pbuf[pix[0]]), eval_pos(m, pbuf[pix[1]]),
+                                        eval_pos(m, pbuf[pix[2]]), eval_pos(m, pbuf[pix[3]])};
+                            int ap = 0;
+                            for (int q = 1; q < 4; ++q) if (s[q] > s[ap]) ap = q;
+                            int cp = twin_pol ? (2 * m) : m;
+                            if (s[ap] >= thr_hi_p[m]) {
+                                uint8_t* br = bins.data() + static_cast<size_t>(cp) * N_BINS;
+                                if (br[b4] < 16) ++br[b4];
+                                if (br[b2] < 16) ++br[b2];
+                                if (br[20] < 16) ++br[20];
+                            }
+                            if (s[ap] > best_score[cp]) { best_score[cp] = s[ap]; best_pix[cp] = pix[ap]; best_bin[cp] = b4; }
+                            if (twin_pol) {
+                                int sn[4];
+                                if (fast_sym) { for (int q = 0; q < 4; ++q) sn[q] = -s[q]; }
+                                else { for (int q = 0; q < 4; ++q) sn[q] = eval_neg_twin(m, pbuf[pix[q]]); }
+                                int an = 0;
+                                for (int q = 1; q < 4; ++q) if (sn[q] > sn[an]) an = q;
+                                int cn = 2 * m + 1;
+                                if (sn[an] >= thr_hi_n[m]) {
+                                    uint8_t* br = bins.data() + static_cast<size_t>(cn) * N_BINS;
+                                    if (br[b4] < 16) ++br[b4];
+                                    if (br[b2] < 16) ++br[b2];
+                                    if (br[20] < 16) ++br[20];
+                                }
+                                if (sn[an] > best_score[cn]) { best_score[cn] = sn[an]; best_pix[cn] = pix[an]; best_bin[cn] = b4; }
+                            }
+                        }
+                    }
+                }
+
+                for (int y = 0; y < num_classes; ++y) sc[y] = bias[y];
+                for (int f = 0; f < F; ++f) {
+                    int a = bins[f];
+                    if (a == 0) continue;
+                    const int16_t* wr = W.data() + static_cast<size_t>(f) * C_PAD;
+                    for (int y = 0; y < num_classes; ++y) sc[y] += a * wr[y];
+                }
+                int pred = 0;
+                for (int y = 1; y < num_classes; ++y) if (sc[y] > sc[pred]) pred = y;
+                if (pred == tl) ++ok;
+
+                int hw = (tl + 1) % num_classes, hs = -2000000000;
+                for (int y = 0; y < num_classes; ++y) if (y != tl && sc[y] > hs) { hs = sc[y]; hw = y; }
+                int ny = (rng.bounded(4U) != 0) ? hw : static_cast<int>(rng.bounded(static_cast<uint32_t>(num_classes - 1)));
+                if (ny >= tl && ny == tl) ny = (tl + 1) % num_classes;
+
+                uint32_t pp = static_cast<uint32_t>(T_p - std::clamp(sc[tl], -T_p, T_p));
+                uint32_t pn = static_cast<uint32_t>(T_p + std::clamp(sc[ny], -T_p, T_p));
+                if (pp > 0) {
+                    uint32_t th = (pp >= p_den) ? 0xFFFFFFFFU : static_cast<uint32_t>((static_cast<uint64_t>(pp) << 32) / p_den);
+                    if (pp >= p_den || rng.next_u32() < th) bias[tl] += 1;
+                    for (int f = 0; f < F; ++f) if (bins[f] && (pp >= p_den || rng.next_u32() < th)) {
+                        int16_t& w = W[static_cast<size_t>(f) * C_PAD + tl];
+                        if (w < 256) ++w;
+                    }
+                }
+                if (pn > 0) {
+                    uint32_t th = (pn >= p_den) ? 0xFFFFFFFFU : static_cast<uint32_t>((static_cast<uint64_t>(pn) << 32) / p_den);
+                    if (pn >= p_den || rng.next_u32() < th) bias[ny] -= 1;
+                    for (int f = 0; f < F; ++f) if (bins[f] && (pn >= p_den || rng.next_u32() < th)) {
+                        int16_t& w = W[static_cast<size_t>(f) * C_PAD + ny];
+                        if (w > -256) --w;
+                    }
+                }
+                // After epoch 1 warmup of W, send direct class-label Type I/II TA feedback into ZCA clauses!
+                if (ep >= 2) {
+                    for (int m = 0; m < M; ++m) {
+                        if (rng.bounded(static_cast<uint32_t>(std::max(1, td_prob_den * 4))) != 0) continue;
+                        int best_c = twin_pol ? (2 * m) : m;
+                        bool fl = false;
+                        int w_tl = W[(static_cast<size_t>(best_c) * N_BINS + best_bin[best_c]) * C_PAD + tl]
+                                 + W[(static_cast<size_t>(best_c) * N_BINS + 20) * C_PAD + tl];
+                        int w_ny = W[(static_cast<size_t>(best_c) * N_BINS + best_bin[best_c]) * C_PAD + ny]
+                                 + W[(static_cast<size_t>(best_c) * N_BINS + 20) * C_PAD + ny];
+                        if (twin_pol) {
+                            int cn = 2 * m + 1;
+                            int w_tl_n = W[(static_cast<size_t>(cn) * N_BINS + best_bin[cn]) * C_PAD + tl]
+                                       + W[(static_cast<size_t>(cn) * N_BINS + 20) * C_PAD + tl];
+                            int w_ny_n = W[(static_cast<size_t>(cn) * N_BINS + best_bin[cn]) * C_PAD + ny]
+                                       + W[(static_cast<size_t>(cn) * N_BINS + 20) * C_PAD + ny];
+                            if (std::abs(w_tl_n - w_ny_n) > std::abs(w_tl - w_ny)) {
+                                best_c = cn; fl = true; w_tl = w_tl_n; w_ny = w_ny_n;
+                            }
+                        }
+                        if (w_tl > 4 && pp > 0 && rng.bounded(p_den) < pp)
+                            type1_update(m, pbuf[best_pix[best_c]], fl, rng);
+                        else if (w_ny > 4 && pn > 0 && rng.bounded(p_den) < pn)
+                            type2_update(m, pbuf[best_pix[best_c]], fl, rng);
+                    }
+                }
+            }
+            if (ep >= 2) recalibrate_thresholds(imgs, train_indices, last_pos_pct, last_neg_pct, rng);
+            double al = 0; for (int m = 0; m < M; ++m) al += n_inc[m];
+            std::cout << "    [Control-C SupZCA Ep " << ep << "/" << n_epochs << "] tr="
+                      << std::fixed << std::setprecision(2) << (100.0 * ok / n_tr)
+                      << "% | avg_lits=" << std::setprecision(1) << (al / M) << "\n" << std::flush;
+        }
+    }
+
     void fit_unsupervised(const std::vector<Image>& imgs, const std::vector<int>& train_indices,
                           int num_clauses, int patch_sz, bool use_twin, int tau_q8, double eps_zca,
                           int mis_p, int max_inc, int n_iters, int pos_pct, int neg_pct,
@@ -457,6 +711,8 @@ struct PureTMCompetitiveL1 {
         mis_pen = mis_p;
         max_inc_l1 = max_inc;
         ac_only_mode = ac_only_clauses;
+        last_pos_pct = pos_pct;
+        last_neg_pct = neg_pct;
         zca.fit(imgs, train_indices, patch_sz, 160000, eps_zca, tau_q8, rng);
         dual_tau = use_dual_tau && (2 * zca.D_ac <= 128);
         tau2_q8 = t2_q8;

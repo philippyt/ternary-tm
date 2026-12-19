@@ -229,3 +229,27 @@ Both levers worked cleanly together: Goal-1 pure-TA ZCA patch parts + frozen-L1 
 
 **notes**
 Huge scaling win: pre-fixed final-round VAL jumped to **`83.46%` `1×` / `84.98%` `14×`** (train-centred; `82.90% / 84.32%` raw) — `+2.60%` `1×` / `+2.38%` `14×` over frozen `L1(56k)`, and even `L2` alone reached `80.32%` TTA. Note that validation is ~0.8% higher than test on our earlier 56k runs, so this projects to `~84.1–84.2%` test (already well above the `82.8%` specialist-ensemble TM record at ~15× smaller footprint, pending multi-seed test confirmation later). Next per user directive: run the controlled **Top-Down Feedback experiment (`Greedy` vs `C` direct-supervised ZCA vs `A` top-down→ZCA vs `B` top-down→ZCA+L1)** on the saved `L1(14k)` checkpoint (`val-split 5000`, equal total epochs, pre-fixed final round).
+
+## [2026-12-19 01:32] Controlled Top-Down Feedback Experiment: Greedy vs Control C vs Arm A vs Arm B
+
+**config**
+- model: `PureGreedy2TM` loaded frozen `L1(14k)` (`l1_dual_14k_s42.ckpt`, `77.62% / 79.96%`), `M=240` L1 clauses + `20` spatial class-evidence ch + `PureTM-ZCA (P=4, M=64×2 + 16 DC = 144ch)` -> `C_l2=404`, `L2: K_L2=14,000`, `L1-drop 1/6`, stripped `5.58 MB`
+- equal L2 update budget across all 4 arms: `14 L2-TR + 4 Solo-JR + 6 Joint-JR + 3 cycles (1 L1-TD [A/B only] + 1 L2-Adapt [all 4]) + 6 Final Joint-JR`, `td_prob=1/4`, pre-fixed final round (zero peak picking)
+- dataset: CIFAR-10 `45,000` train / `5,000` val, seed 42
+- logs: `results/raw/td_mode{0,1,2,3}_s42.log`
+
+**result**
+| Arm | Pre-L2 Probe | `L2_solo` (`1× / 14×`) | `L1+L2` Raw (`1× / 14×`) | `L1+L2` Train-Centred (`1× / 14×`) | Delta vs Greedy Raw `14×` |
+|---|---:|---:|---:|---:|---:|
+| *(Ref: Continuous Greedy JR, no adapt reset)* | `60.42%` | `72.82% / 78.96%` | **`81.28% / 83.32%`** | `81.00% / 82.96%` | `+0.40%` |
+| **Mode 0: `Greedy` (equal-budget)** | `60.42%` | `73.98% / 79.00%` | **`80.48% / 82.92%`** | `80.18% / 82.08%` | baseline |
+| **Mode 1: `Control C` (Direct SupZCA, 5 ep)** | `60.52%` | `73.92% / 78.48%` | `80.00% / 82.72%` | `80.26% / 82.64%` | `-0.20%` |
+| **Mode 2: `Arm A` (Top-Down → ZCA only)** | `60.42%` | `64.14% / 71.76%` | `79.74% / 82.34%` | `79.52% / 81.96%` | `-0.58%` |
+| **Mode 3: `Arm B` (Top-Down → ZCA + L1 parts)** | `60.42%` | `70.80% / 77.72%` | `80.04% / 82.42%` | `79.92% / 82.18%` | `-0.50%` |
+
+**notes**
+Clean negative result for this first top-down formulation — neither `A`, `B`, nor `C` beat `Greedy` (`82.92%` equal-budget / `83.32%` continuous JR). Exact root-cause diagnosed from per-cycle logs:
+1. **Top-down step size was ~20× too large in Arm A:** `zca(T1/T2) = 7,891 / 5,182` (~`204` updates per ZCA clause in 1 epoch) rewrote the 64 ZCA clauses faster than `L2` could track, causing `L2_solo` to drop `73.02% → 69.14% → 55.36% → 47.82%` after each `[L1-TD]` epoch (and finishing at `64.14%` vs `73.98%` greedy). Arm B updated ZCA 3× less aggressively (`~2,300` T1/T2) and lost far less `L2_solo` (`70.80%`), confirming representation drift was the primary failure mode.
+2. **Schedule disruption:** running `[L2-ADAPT]` TR *after* Joint JR clamped `±512` JR weights back to `±128` (`80.76% → 76.54%`), costing `-0.40%` even in Greedy (`82.92%` vs `83.32%` continuous).
+3. **Control C insight:** direct class-label supervision of the 64 ZCA clauses barely moved the probe (`60.42% → 60.52%`) and slightly reduced L2 accuracy (`82.72%` vs `82.92%`), suggesting unsupervised competitive TA already forms a diverse local patch basis.
+If retrying top-down: lower rate by `16–20×` (`td_prob_den=64`, ~`10` updates/clause/epoch) and run alternating cycles *before* continuous Joint JR. Otherwise, greedy freezing + continuous JR (`84.98%` val at `98k`) is already cleaner and stronger.

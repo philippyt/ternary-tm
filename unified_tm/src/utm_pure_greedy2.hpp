@@ -24,6 +24,8 @@ struct PureGreedy2Config {
     int neg_pct = 45;          // Target % of -1 per part channel (middle ~37% = Kleene unknown 0)
     bool use_cls_map = true;   // Append 2*num_classes calibrated spatial L1 class-evidence channels
     int zca_l1_m = 0;          // If >0, also fuse PureTMCompetitiveL1(P=4, M=zca_l1_m x 2 + 16 DC) ZCA parts into L2!
+    int sup_zca_epochs = 0;    // Control C: if >0, refine PureTM-ZCA directly on train class labels before freezing!
+    int sup_zca_prob_den = 4;
     int l1_tr_drop_den = 0;    // If >1, apply 1/den stochastic clause dropout on frozen L1 during L2 training ONLY
     bool use_l1_skip = true;   // Include frozen L1 vote during Joint L1+L2 JR
     int l1_skip_num = 1;       // Rational scaling for frozen L1 vote in joint score
@@ -73,6 +75,15 @@ struct L1PartExtractor {
 
     static const ConvPatchHeadTM* get_head(const UnifiedVisionTM& l1, int br, int h) {
         const auto& b = l1.branches[br];
+        if (h == 0 && b.has_hires)  return &b.hires_head;
+        if (h == 1 && b.has_hires2) return &b.hires2_head;
+        if (h == 2 && b.has_mid)    return &b.mid_head;
+        if (h == 3 && b.has_coarse) return &b.coarse_head;
+        return nullptr;
+    }
+
+    static ConvPatchHeadTM* get_head_mut(UnifiedVisionTM& l1, int br, int h) {
+        auto& b = l1.branches[br];
         if (h == 0 && b.has_hires)  return &b.hires_head;
         if (h == 1 && b.has_hires2) return &b.hires2_head;
         if (h == 2 && b.has_mid)    return &b.mid_head;
@@ -362,6 +373,60 @@ struct L1PartExtractor {
     size_t compact_bytes() const {
         return parts.size() * 6 + (use_cls_map ? (parts.size() * num_classes * 2 + num_classes * 16) : 0);
     }
+
+    // Re-calibrate shifted CSA thresholds strictly on 1,200 train images after top-down L1 updates (Arm B)
+    void recalibrate_thresholds(const UnifiedVisionTM& l1, const std::vector<Image>& imgs,
+                                const std::vector<int>& train_indices, int pos_pct, int neg_pct, FastRNG& rng) {
+        const int M = static_cast<int>(parts.size());
+        const int n_tr = static_cast<int>(train_indices.size());
+        const int n_cal = std::min(n_tr, 1200);
+        std::vector<int> cal_idx(n_cal);
+        for (int i = 0; i < n_cal; ++i) cal_idx[i] = train_indices[rng.bounded(static_cast<uint32_t>(n_tr))];
+        constexpr int H_BINS = 256;
+        std::vector<int64_t> hist(static_cast<size_t>(M) * H_BINS, 0);
+        #pragma omp parallel
+        {
+            UnifiedVisionTM::Workspace lws;
+            std::vector<int64_t> lhist(static_cast<size_t>(M) * H_BINS, 0);
+            int16_t sbuf[256];
+            #pragma omp for schedule(static)
+            for (int ci = 0; ci < n_cal; ++ci) {
+                l1.forward(imgs[cal_idx[ci]], lws, 0ULL, true, 0, 0ULL);
+                for (int m = 0; m < M; ++m) {
+                    const auto& sp = parts[m];
+                    const ConvPatchHeadTM* H = get_head(l1, sp.branch_idx, sp.head_idx);
+                    const auto* C = get_cache(lws, sp.branch_idx, sp.head_idx);
+                    H->bank.eval_clause_csa_shifted_scores_256(sp.clause_idx, C->bit_pair.data(), sbuf);
+                    int64_t* hr = lhist.data() + static_cast<size_t>(m) * H_BINS;
+                    for (int g = 0; g < H->G_grid; ++g)
+                        if ((H->valid_masks64[g >> 6] >> (g & 63)) & 1ULL)
+                            ++hr[std::clamp<int>(sbuf[g], 0, H_BINS - 1)];
+                }
+            }
+            #pragma omp critical
+            {
+                for (size_t i = 0; i < hist.size(); ++i) hist[i] += lhist[i];
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            const int64_t* hr = hist.data() + static_cast<size_t>(m) * H_BINS;
+            int64_t tot = 0; int min_b = H_BINS - 1, max_b = 0;
+            for (int b = 0; b < H_BINS; ++b) { tot += hr[b]; if (hr[b] > 0) { if (b < min_b) min_b = b; if (b > max_b) max_b = b; } }
+            int64_t ql = (tot * neg_pct) / 100, qh = (tot * (100 - pos_pct)) / 100, acc = 0;
+            int vlo = min_b, vhi = max_b; bool gl = false, gh = false;
+            for (int b = min_b; b <= max_b; ++b) {
+                acc += hr[b];
+                if (!gl && acc >= ql) { vlo = b; gl = true; }
+                if (!gh && acc >= qh) { vhi = b; gh = true; break; }
+            }
+            if (max_b > min_b) {
+                if (vhi <= min_b) vhi = min_b + 1;
+                if (vhi <= vlo) { if (vlo > min_b) vlo = vhi - 1; else vhi = std::min(max_b, vlo + 1); }
+            }
+            parts[m].thr_lo_s = vlo;
+            parts[m].thr_hi_s = vhi;
+        }
+    }
 };
 
 // Goal 2 Engine: Frozen Pure-Tsetlin Layer 1 (UnifiedVisionTM) + Pure-Tsetlin Layer 2 (CSA heads)
@@ -441,6 +506,11 @@ struct PureGreedy2TM {
         if (has_zca_l1) {
             zca_l1.fit_unsupervised(tr_imgs, train_indices, cfg.zca_l1_m, 4, true, 45, 0.1,
                                     1, 72, 400000, 15, 47, true, rng, true, 175, true);
+            if (cfg.sup_zca_epochs > 0) {
+                std::cout << "  [Control C] Refining PureTM-ZCA directly on class labels (" << cfg.sup_zca_epochs << " ep)...\n" << std::flush;
+                zca_l1.fit_supervised_refine(tr_imgs, train_indices, cfg.num_classes,
+                                             cfg.sup_zca_epochs, cfg.sup_zca_prob_den, rng);
+            }
             C_l2 += zca_l1.C_out;
         }
 
@@ -771,6 +841,196 @@ struct PureGreedy2TM {
         if (has_wide)  l2_wide.decay_weights(div);
         if (has_wide2) l2_wide2.decay_weights(div);
         if (has_pyr)   l2_pyr.decay_weights(div);
+    }
+
+    struct TopDownStats {
+        int64_t zca_t1 = 0, zca_t2 = 0, l1_t1 = 0, l1_t2 = 0;
+    };
+
+    // Symbolic Top-Down Tsetlin Credit Assignment (Arm A: ZCA only; Arm B: ZCA + L1's M extracted clauses).
+    // Uses consensus per-(channel, 16x16 cell) votes, prefers Kleene 0 (unknown) for Type II single-literal repair,
+    // exact sign inversion for negated L2 literals, and exact 2x2 max-pool + polarity-twin routing!
+    void topdown_l1_batch(const Image* imgs, const Workspace* ws_arr, int B, FastRNG& rng,
+                          int T_jr, bool update_zca, bool update_l1_parts, int td_prob_den,
+                          TopDownStats& stats) {
+        const uint32_t p_den = static_cast<uint32_t>(std::max(2, 2 * T_jr));
+        const int M_l1 = static_cast<int>(extractor.parts.size());
+        const int zca_off = extractor.C_out;
+        const int zca_ch_end = has_zca_l1 ? (zca_off + (zca_l1.twin_pol ? 2 * zca_l1.M : zca_l1.M)) : zca_off;
+        const bool fast_sym = has_zca_l1 && zca_l1.ac_only_mode && (zca_l1.mis_pen == 1);
+
+        std::vector<int16_t> td_vote(static_cast<size_t>(C_l2) * 256);
+        std::vector<int> unk_idx, mat_idx;
+        std::vector<int8_t> tmp_l1_patch;
+        unk_idx.reserve(64); mat_idx.reserve(64);
+
+        auto scan_l2_head = [&](const ConvPatchHeadTM& H, const ConvPatchHeadTM::ForwardCache& C,
+                                const TernaryMap& m1, int tl, int ny, uint32_t pp, uint32_t pn) {
+            const bool use_swa = (H.swa_count > 0 && H.W_swa.size() == H.W.size());
+            const int16_t* Wp = use_swa ? H.W_swa.data() : H.W.data();
+            const int C_half = H.C_in / 2;
+            const int H_dim = H.K_patch * H.K_patch * C_half;
+            const int half_k = H.K_patch / 2;
+
+            auto decode_lit = [&](uint16_t lit, int oy, int ox, int& ch, int& by, int& bx, bool& want_pos) -> bool {
+                int f = static_cast<int>(lit >> 1);
+                if (f >= H_dim && f < H_dim + 6) return false; // location tag
+                want_pos = ((lit & 1U) == 0);
+                int hi = (f < H_dim) ? 0 : 1;
+                int loc = (hi == 0) ? f : (f - H_dim - 6);
+                int pidx = loc / C_half;
+                ch = hi * C_half + (loc % C_half);
+                if (!((update_l1_parts && ch < M_l1) || (update_zca && ch >= zca_off && ch < zca_ch_end))) return false;
+                int dy = (pidx / H.K_patch) - half_k;
+                int dx = (pidx % H.K_patch) - half_k;
+                by = H.sy + oy + dy * H.dilation;
+                bx = H.sx + ox + dx * H.dilation;
+                return (by >= 0 && by < 16 && bx >= 0 && bx < 16);
+            };
+
+            // Case 1: Missed positive L2 clauses supporting tl (sample ~1/4 of tl's clauses for speed)
+            if (pp > 0) {
+                for (int k = tl; k < H.K; k += cfg.num_classes) {
+                    if (C.clause_fired[k]) continue;
+                    const int16_t* wb = Wp + (static_cast<size_t>(k) * ConvPatchHeadTM::Q_BINS + 11) * H.C_PAD;
+                    if (wb[tl] < 8) continue;
+                    if (rng.bounded(4U) != 0 || rng.bounded(p_den) >= pp) continue;
+                    const uint16_t* lits = H.bank.clause_lits_ptr(k);
+                    const int inc = static_cast<int>(H.bank.inc_count[k]);
+                    if (inc == 0) continue;
+                    // Pick best-matching cell among 4 random valid cells ("closest to firing")
+                    int best_oy = 0, best_ox = 0, best_sc = -99999;
+                    for (int t = 0; t < 4; ++t) {
+                        int oy = static_cast<int>(rng.bounded(static_cast<uint32_t>(H.oH)));
+                        int ox = static_cast<int>(rng.bounded(static_cast<uint32_t>(H.oW)));
+                        int sc = 0;
+                        for (int i = 0; i < inc; ++i) {
+                            int ch, by, bx; bool wp;
+                            if (!decode_lit(lits[i], oy, ox, ch, by, bx, wp)) continue;
+                            int8_t v = m1.pixel_ptr(by, bx)[ch];
+                            if (v == 0) continue;
+                            if (wp ? (v > 0) : (v < 0)) sc += 1; else sc -= 2;
+                        }
+                        if (sc > best_sc) { best_sc = sc; best_oy = oy; best_ox = ox; }
+                    }
+                    for (int i = 0; i < inc; ++i) {
+                        int ch, by, bx; bool wp;
+                        if (!decode_lit(lits[i], best_oy, best_ox, ch, by, bx, wp)) continue;
+                        int8_t v = m1.pixel_ptr(by, bx)[ch];
+                        if (wp ? (v <= 0) : (v >= 0)) {
+                            td_vote[static_cast<size_t>(ch) * 256 + by * 16 + bx] += static_cast<int16_t>(wp ? 1 : -1);
+                        }
+                    }
+                }
+            }
+
+            // Case 2: False positive L2 clauses supporting wrong class ny (fired wrongly -> flip ONE Kleene-0 part!)
+            if (pn > 0) {
+                for (int k : C.active_clauses) {
+                    const int16_t* wb = Wp + (static_cast<size_t>(k) * ConvPatchHeadTM::Q_BINS + 11) * H.C_PAD;
+                    if (wb[ny] < 8) continue;
+                    if (rng.bounded(2U) != 0 || rng.bounded(p_den) >= pn) continue;
+                    int g = static_cast<int>(C.best_g[k]);
+                    if (g < 0 || g >= H.G_grid) continue;
+                    int oy = H.grid_oy[g], ox = H.grid_ox[g];
+                    const uint16_t* lits = H.bank.clause_lits_ptr(k);
+                    const int inc = static_cast<int>(H.bank.inc_count[k]);
+                    unk_idx.clear(); mat_idx.clear();
+                    for (int i = 0; i < inc; ++i) {
+                        int ch, by, bx; bool wp;
+                        if (!decode_lit(lits[i], oy, ox, ch, by, bx, wp)) continue;
+                        int8_t v = m1.pixel_ptr(by, bx)[ch];
+                        if (v == 0) unk_idx.push_back(i);
+                        else if (wp ? (v > 0) : (v < 0)) mat_idx.push_back(i);
+                    }
+                    const auto& pool = !unk_idx.empty() ? unk_idx : mat_idx;
+                    if (pool.empty()) continue;
+                    int pick_i = pool[rng.bounded(static_cast<uint32_t>(pool.size()))];
+                    int ch, by, bx; bool wp;
+                    if (decode_lit(lits[pick_i], oy, ox, ch, by, bx, wp)) {
+                        // Invert sign: if +ch -> send Type II (-1) to drop 0 -> -1; if ~ch -> send Type I (+1) to push 0 -> +1!
+                        td_vote[static_cast<size_t>(ch) * 256 + by * 16 + bx] += static_cast<int16_t>(wp ? -1 : 1);
+                    }
+                }
+            }
+        };
+
+        for (int b = 0; b < B; ++b) {
+            const int tl = imgs[b].label;
+            const auto& sc = ws_arr[b].joint_scores;
+            int ny = (tl + 1) % cfg.num_classes, hs = -2000000000;
+            for (int y = 0; y < cfg.num_classes; ++y)
+                if (y != tl && sc[y] > hs) { hs = sc[y]; ny = y; }
+            uint32_t pp = static_cast<uint32_t>(T_jr - std::clamp(sc[tl], -T_jr, T_jr));
+            uint32_t pn = static_cast<uint32_t>(T_jr + std::clamp(sc[ny], -T_jr, T_jr));
+            if (pp == 0 && pn == 0) continue;
+
+            std::fill(td_vote.begin(), td_vote.end(), int16_t{0});
+            if (has_mid) scan_l2_head(l2_mid, ws_arr[b].mid_c, ws_arr[b].m1, tl, ny, pp, pn);
+            if (has_d2)  scan_l2_head(l2_d2,  ws_arr[b].d2_c,  ws_arr[b].m1, tl, ny, pp, pn);
+            if (has_k5)  scan_l2_head(l2_k5,  ws_arr[b].k5_c,  ws_arr[b].m1, tl, ny, pp, pn);
+
+            // Apply consensus top-down updates into PureTM-ZCA (Arm A & Arm B)
+            if (update_zca && has_zca_l1) {
+                const int W_im = imgs[b].W;
+                for (int m = 0; m < zca_l1.M; ++m) {
+                    int best_v = 0, best_abs = 0, best_cell = 0;
+                    bool best_neg_twin = false;
+                    const int cp = zca_off + (zca_l1.twin_pol ? 2 * m : m);
+                    const int16_t* vp = td_vote.data() + static_cast<size_t>(cp) * 256;
+                    for (int c = 0; c < 256; ++c) {
+                        int av = vp[c] < 0 ? -vp[c] : vp[c];
+                        if (av > best_abs) { best_abs = av; best_v = vp[c]; best_cell = c; best_neg_twin = false; }
+                    }
+                    if (zca_l1.twin_pol) {
+                        const int16_t* vn = td_vote.data() + static_cast<size_t>(cp + 1) * 256;
+                        for (int c = 0; c < 256; ++c) {
+                            int av = vn[c] < 0 ? -vn[c] : vn[c];
+                            if (av > best_abs) { best_abs = av; best_v = vn[c]; best_cell = c; best_neg_twin = true; }
+                        }
+                    }
+                    if (best_abs < 2 || rng.bounded(static_cast<uint32_t>(std::max(1, td_prob_den))) != 0) continue;
+                    int by = best_cell >> 4, bx = best_cell & 15;
+                    int y0 = by * 2, x0 = bx * 2;
+                    int pix[4] = {y0 * W_im + x0, y0 * W_im + x0 + 1, (y0 + 1) * W_im + x0, (y0 + 1) * W_im + x0 + 1};
+                    int ap = 0, best_ps = -999999;
+                    for (int q = 0; q < 4; ++q) {
+                        int sv = best_neg_twin ? (fast_sym ? -zca_l1.eval_pos(m, ws_arr[b].zca_pbuf[pix[q]])
+                                                           : zca_l1.eval_neg_twin(m, ws_arr[b].zca_pbuf[pix[q]]))
+                                               : zca_l1.eval_pos(m, ws_arr[b].zca_pbuf[pix[q]]);
+                        if (sv > best_ps) { best_ps = sv; ap = q; }
+                    }
+                    if (best_v > 0) { zca_l1.type1_update(m, ws_arr[b].zca_pbuf[pix[ap]], best_neg_twin, rng); ++stats.zca_t1; }
+                    else            { zca_l1.type2_update(m, ws_arr[b].zca_pbuf[pix[ap]], best_neg_twin, rng); ++stats.zca_t2; }
+                }
+            }
+
+            // Apply gentle consensus top-down updates into L1's M extracted clauses (Arm B ONLY)
+            if (update_l1_parts) {
+                for (int m = 0; m < M_l1; ++m) {
+                    const int16_t* vm = td_vote.data() + static_cast<size_t>(m) * 256;
+                    int best_v = 0, best_abs = 0, best_cell = 0;
+                    for (int c = 0; c < 256; ++c) {
+                        int av = vm[c] < 0 ? -vm[c] : vm[c];
+                        if (av > best_abs) { best_abs = av; best_v = vm[c]; best_cell = c; }
+                    }
+                    if (best_abs < 2 || rng.bounded(static_cast<uint32_t>(std::max(1, td_prob_den * 2))) != 0) continue;
+                    const auto& sp = extractor.parts[m];
+                    ConvPatchHeadTM* H = L1PartExtractor::get_head_mut(l1, sp.branch_idx, sp.head_idx);
+                    const auto* C = L1PartExtractor::get_cache(ws_arr[b].l1_ws, sp.branch_idx, sp.head_idx);
+                    if (!H || !C || !C->in_map_ptr) continue;
+                    int oy = (best_cell >> 4) - sp.cy_off;
+                    int ox = (best_cell & 15) - sp.cx_off;
+                    if (oy < 0 || oy >= H->oH || ox < 0 || ox >= H->oW) continue;
+                    tmp_l1_patch.resize(H->D_total);
+                    extract_halfmajor_patch_i8(*C->in_map_ptr, H->K_patch, H->dilation,
+                                               H->sy + oy * H->stride, H->sx + ox * H->stride,
+                                               oy, ox, H->oH, H->oW, tmp_l1_patch.data());
+                    if (best_v > 0) { H->bank.feedback_type1_avx2(sp.clause_idx, 1, tmp_l1_patch.data(), rng); ++stats.l1_t1; }
+                    else            { H->bank.feedback_type2_avx2(sp.clause_idx, tmp_l1_patch.data(), rng);    ++stats.l1_t2; }
+                }
+            }
+        }
     }
 };
 

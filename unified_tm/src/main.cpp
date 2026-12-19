@@ -204,6 +204,11 @@ int main(int argc, char** argv) {
     int g2_l1_drop_den = 0;
     int g2_l2_jt_margin = -1;
     int g2_l2_cutout = 3;
+    int td_mode = 0;       // 0=Greedy, 1=Control C (direct supervised ZCA), 2=Arm A (TD->ZCA), 3=Arm B (TD->ZCA+L1)
+    int td_cycles = 0;     // Number of alternating (1 L1-TD + 1 L2-adapt) cycles (equal L2-adapt for Greedy/C!)
+    int td_prob_den = 4;   // Low feedback probability denominator (1/den per clause per image)
+    int td_final_jr = 6;   // Final Joint JR rounds after alternating cycles
+    int sup_zca_ep = 6;    // Direct supervised ZCA epochs for Control C
     std::string l1_load_path, l1_save_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -302,6 +307,11 @@ int main(int argc, char** argv) {
         else if (a == "--g2-l1-drop-den" && i + 1 < argc) g2_l1_drop_den = std::stoi(argv[++i]);
         else if (a == "--l2-jt-margin" && i + 1 < argc) g2_l2_jt_margin = std::stoi(argv[++i]);
         else if (a == "--l2-cutout" && i + 1 < argc) g2_l2_cutout = std::stoi(argv[++i]);
+        else if (a == "--td-mode" && i + 1 < argc) td_mode = std::stoi(argv[++i]);
+        else if (a == "--td-cycles" && i + 1 < argc) td_cycles = std::stoi(argv[++i]);
+        else if (a == "--td-prob-den" && i + 1 < argc) td_prob_den = std::stoi(argv[++i]);
+        else if (a == "--td-final-jr" && i + 1 < argc) td_final_jr = std::stoi(argv[++i]);
+        else if (a == "--sup-zca-ep" && i + 1 < argc) sup_zca_ep = std::stoi(argv[++i]);
         else if (a == "--l1-load" && i + 1 < argc) l1_load_path = argv[++i];
         else if (a == "--l1-save" && i + 1 < argc) l1_save_path = argv[++i];
     }
@@ -736,6 +746,8 @@ int main(int argc, char** argv) {
         g2c.neg_pct = l1_neg_pct;
         g2c.use_cls_map = (g2_cls_map != 0);
         g2c.zca_l1_m = g2_add_zca;
+        g2c.sup_zca_epochs = (td_mode == 1) ? sup_zca_ep : 0;
+        g2c.sup_zca_prob_den = td_prob_den;
         g2c.l1_tr_drop_den = g2_l1_drop_den;
         g2c.use_l1_skip = true;
         g2c.l1_skip_num = g2_skip_num;
@@ -857,6 +869,125 @@ int main(int argc, char** argv) {
                       << " | L2solo=" << l2_solo << "%"
                       << " | " << (is_joint_jr ? "L1+L2(1x)=" : "Cur(1x)=") << acc_j << "%"
                       << " | " << std::setprecision(1) << el << "s\n" << std::flush;
+        }
+
+        // Optional Alternating Top-Down Refinement Phase (equal L2 update budget across Greedy/C/A/B!)
+        if (td_cycles > 0) {
+            const bool do_td_zca = (td_mode == 2 || td_mode == 3);
+            const bool do_td_l1  = (td_mode == 3);
+            const char* mname = (td_mode == 0) ? "Greedy(EqualBudget)"
+                              : (td_mode == 1) ? "Control-C(SupZCA)"
+                              : (td_mode == 2) ? "Arm-A(TD->ZCA)"
+                                               : "Arm-B(TD->ZCA+L1)";
+            std::cout << "\n[TD-PHASE " << mname << "] cycles=" << td_cycles
+                      << " final_jr=" << td_final_jr << " td_prob=1/" << td_prob_den << "\n" << std::flush;
+
+            for (int cy = 1; cy <= td_cycles; ++cy) {
+                // Step 1 (Arms A & B ONLY): Unfreeze L1 (ZCA / ZCA+L1 parts), keep L2 FROZEN, run 1 top-down epoch!
+                if (do_td_zca || do_td_l1) {
+                    model.set_l2_drop(0, 0);
+                    model.prepare_l2_swa();
+                    for (int i = n_train - 1; i > 0; --i)
+                        std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+                    PureGreedy2TM::TopDownStats td_st;
+                    int tr_ok = 0;
+                    for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                        int bN = std::min(batch_sz, n_train - b0);
+                        for (int b = 0; b < bN; ++b) aseeds[b] = master_rng.next_u64() | 1ULL;
+                        #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                        for (int b = 0; b < bN; ++b) {
+                            FastRNG ar(aseeds[b]);
+                            bimgs[b] = augment_image(tr_ds.items[order[b0 + b]], ar, flip, std::max(1, max_shift - 1), max_deg / 2, jitter, zero_border);
+                            // L2 frozen (SWA weights), L1 uses stochastic dropout to reflect val errors!
+                            int pred = model.forward_l2(bimgs[b], tr2_ws[b], (g2c.l1_tr_drop_den > 1) ? (aseeds[b] ^ 0x999ULL) : 0ULL,
+                                                        true, true, 0, 0ULL, false);
+                            if (pred == bimgs[b].label) ++tr_ok;
+                        }
+                        model.topdown_l1_batch(bimgs.data(), tr2_ws.data(), bN, master_rng,
+                                               T_jr2_joint, do_td_zca, do_td_l1, td_prob_den, td_st);
+                    }
+                    // Strictly train-only threshold recalibration after L1 clause updates (prevents threshold shift drift!)
+                    if (do_td_zca && model.has_zca_l1) {
+                        model.zca_l1.recalibrate_thresholds(tr_ds.items, train_indices, 15, 47, master_rng);
+                    }
+                    if (do_td_l1) {
+                        model.extractor.recalibrate_thresholds(model.l1, tr_ds.items, train_indices, g2c.pos_pct, g2c.neg_pct, master_rng);
+                    }
+                    double l2_solo = 0.0;
+                    double acc_j = eval_g2(eval_pool, true, true, 1, false, &l2_solo);
+                    double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::cout << "  Cy " << cy << " [L1-TD]   | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train)
+                              << "% | L2solo=" << l2_solo << "% | L1+L2(1x)=" << acc_j
+                              << "% | zca(T1/T2)=" << td_st.zca_t1 << "/" << td_st.zca_t2
+                              << " l1(T1/T2)=" << td_st.l1_t1 << "/" << td_st.l1_t2
+                              << " | " << std::setprecision(1) << el << "s\n" << std::flush;
+                }
+
+                // Step 2 (ALL 4 ARMS — exact equal L2 update count!): Freeze L1, run 1 L2-adapt TR epoch!
+                model.set_l2_drop(1U, 4U);
+                for (int i = n_train - 1; i > 0; --i)
+                    std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+                int tr_ok = 0;
+                for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                    int bN = std::min(batch_sz, n_train - b0);
+                    for (int b = 0; b < bN; ++b) {
+                        aseeds[b] = master_rng.next_u64() | 1ULL;
+                        bseeds[b] = master_rng.next_u64() | 1ULL;
+                        cseeds[b] = g2c.cutout_size > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                    }
+                    #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                    for (int b = 0; b < bN; ++b) {
+                        FastRNG ar(aseeds[b]);
+                        bimgs[b] = augment_image(tr_ds.items[order[b0 + b]], ar, flip, max_shift, max_deg, jitter, zero_border);
+                        int pred = model.forward_l2(bimgs[b], tr2_ws[b], bseeds[b], false, true, g2c.cutout_size, cseeds[b], false);
+                        if (pred == bimgs[b].label) ++tr_ok;
+                    }
+                    model.backward_batch_l2_tr(bimgs.data(), tr2_ws.data(), bN, master_rng, comb_T2, comb_tr_pct);
+                }
+                double l2_solo = 0.0;
+                double acc_j = eval_g2(eval_pool, false, true, 1, false, &l2_solo);
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::cout << "  Cy " << cy << " [L2-ADAPT]| tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train)
+                          << "% | L2solo=" << l2_solo << "% | L1+L2(1x)=" << acc_j
+                          << "% | " << std::setprecision(1) << el << "s\n" << std::flush;
+            }
+
+            // Final Joint JR rounds with clean equal-weight SWA (exact same for all 4 arms!)
+            if (jr_drop_den > 1) model.set_l2_drop(1U, static_cast<uint32_t>(jr_drop_den));
+            else model.set_l2_drop(0, 0);
+            model.reset_l2_swa(true);
+            for (int fep = 1; fep <= td_final_jr; ++fep) {
+                for (int i = n_train - 1; i > 0; --i)
+                    std::swap(order[i], order[static_cast<int>(master_rng.bounded(static_cast<uint32_t>(i + 1)))]);
+                int tr_ok = 0;
+                const bool need_seed = (jr_drop_den > 1);
+                int cur_cut = std::max(0, g2c.cutout_size - 1);
+                for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                    int bN = std::min(batch_sz, n_train - b0);
+                    for (int b = 0; b < bN; ++b) {
+                        aseeds[b] = master_rng.next_u64() | 1ULL;
+                        bseeds[b] = need_seed ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                        cseeds[b] = cur_cut > 0 ? (master_rng.next_u64() | 1ULL) : 0ULL;
+                    }
+                    #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                    for (int b = 0; b < bN; ++b) {
+                        FastRNG ar(aseeds[b]);
+                        bimgs[b] = augment_image(tr_ds.items[order[b0 + b]], ar, flip, std::max(1, max_shift - 1), max_deg / 2, jitter, zero_border);
+                        int pred = model.forward_l2(bimgs[b], tr2_ws[b], bseeds[b], false, true, cur_cut, cseeds[b], false);
+                        if (pred == bimgs[b].label) ++tr_ok;
+                    }
+                    model.backward_batch_l2_tm_jr(bimgs.data(), tr2_ws.data(), bN, master_rng, T_jr2_joint, w_max_jr, true);
+                    if ((b0 + bN) % 10000 < batch_sz) model.accumulate_l2_swa();
+                }
+                model.decay_l2_weights(64);
+                model.accumulate_l2_swa();
+                double l2_solo = 0.0;
+                double acc_j = eval_g2(eval_pool, true, true, 1, false, &l2_solo);
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::cout << "  FinJR " << std::setw(2) << fep << "       | tr=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train)
+                          << "% | L2solo=" << l2_solo << "% | L1+L2(1x)=" << acc_j
+                          << "% | " << std::setprecision(1) << el << "s\n" << std::flush;
+            }
         }
 
         model.compute_train_centring(tr_ds.items, train_indices, model.joint_swa_count > 0, true, 5000);
