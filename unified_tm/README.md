@@ -66,8 +66,8 @@ Sparse text / tabular model (IMDb / Amazon Sales):
 
 | Dataset | Model | Clauses | Stripped Size | Test 1x | Test TTA |
 |---|---|---:|---:|---:|---:|
-| CIFAR-10 | `StackedVisionTM` | 98k | 19.48 MB | 82.53% | 84.03% (14x) |
-| CIFAR-10 | `VisionTM` | 56k | 10.75 MB | 79.90% | 81.75% (14x) |
+| CIFAR-10 | `StackedVisionTM` | 98k | 19.52 MB | 83.15% | 84.25% (14x) |
+| CIFAR-10 | `VisionTM` | 56k | 10.75 MB | 81.04% | 82.14% (14x) |
 | MNIST | `VisionTM` | 27k | 4.80 MB | 99.30% | 99.36% (9x) |
 | K-MNIST | `VisionTM` | 27k | 4.80 MB | 96.29% | 96.43% (9x) |
 | Fashion-MNIST | `VisionTM` | 27k | 4.80 MB | 91.19% | 91.25% (14x) |
