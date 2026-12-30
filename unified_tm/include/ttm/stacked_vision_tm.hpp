@@ -304,6 +304,22 @@ struct PartExtractor {
                                                       pos_m, ge_lo_m);
             const int sW = H->sW;
             const int16_t* cw = sp.cls_w.data();
+            const int cy_off = sp.cy_off, cx_off = sp.cx_off;
+            const bool fast_c10 = use_cls_map && (num_classes == 10);
+            alignas(32) int32_t cw2[8], cw1[8];
+            int32_t cw2_8 = 0, cw2_9 = 0, cw1_8 = 0, cw1_9 = 0;
+            if (fast_c10) {
+                for (int y = 0; y < 8; ++y) { cw2[y] = static_cast<int32_t>(cw[y]) * 2; cw1[y] = static_cast<int32_t>(cw[y]); }
+                cw2_8 = static_cast<int32_t>(cw[8]) * 2; cw2_9 = static_cast<int32_t>(cw[9]) * 2;
+                cw1_8 = static_cast<int32_t>(cw[8]);     cw1_9 = static_cast<int32_t>(cw[9]);
+            }
+            const __m256i v_cw2 = fast_c10 ? _mm256_load_si256(reinterpret_cast<const __m256i*>(cw2)) : _mm256_setzero_si256();
+            const __m256i v_cw1 = fast_c10 ? _mm256_load_si256(reinterpret_cast<const __m256i*>(cw1)) : _mm256_setzero_si256();
+            const int16_t* g_oy = H->grid_oy.data();
+            const int16_t* g_ox = H->grid_ox.data();
+            const int g_lim = static_cast<int>(H->grid_oy.size());
+            const int s_stride = H->stride;
+            const int sx_off = H->sx;
             for (int w = 0; w < 4; ++w) {
                 uint64_t vm = H->valid_masks64[w];
                 uint64_t pm = pos_m[w];
@@ -313,15 +329,25 @@ struct PartExtractor {
                     int bit = ctz64(vm);
                     vm &= vm - 1ULL;
                     int g = g_base + bit;
-                    int oy = g / sW, ox = g % sW;
-                    int by = oy + sp.cy_off, bx = ox + sp.cx_off;
+                    int oy = (g < g_lim) ? static_cast<int>(g_oy[g]) : (g / sW);
+                    int ox = (g < g_lim) ? (s_stride == 1 ? (static_cast<int>(g_ox[g]) + sx_off) : static_cast<int>(g_ox[g])) : (g % sW);
+                    int by = oy + cy_off, bx = ox + cx_off;
                     if (by < 0 || by >= 16 || bx < 0 || bx >= 16) continue;
                     uint64_t bmask = 1ULL << bit;
                     int8_t tr = (pm & bmask) ? int8_t{1} : ((lm & bmask) ? int8_t{0} : int8_t{-1});
                     out16.pixel_ptr(by, bx)[m] = tr;
                     if (use_cls_map && tr != 0) {
                         int32_t* er = ev_buf.data() + static_cast<size_t>(by * 16 + bx) * num_classes;
-                        if (tr > 0) {
+                        if (fast_c10) {
+                            __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(er));
+                            if (tr > 0) {
+                                _mm256_storeu_si256(reinterpret_cast<__m256i*>(er), _mm256_add_epi32(cur, v_cw2));
+                                er[8] += cw2_8; er[9] += cw2_9;
+                            } else {
+                                _mm256_storeu_si256(reinterpret_cast<__m256i*>(er), _mm256_sub_epi32(cur, v_cw1));
+                                er[8] -= cw1_8; er[9] -= cw1_9;
+                            }
+                        } else if (tr > 0) {
                             for (int y = 0; y < num_classes; ++y) er[y] += static_cast<int32_t>(cw[y]) * 2;
                         } else {
                             for (int y = 0; y < num_classes; ++y) er[y] -= static_cast<int32_t>(cw[y]);
@@ -660,16 +686,16 @@ struct StackedVisionTM {
                                 int comb_T = 0, int comb_pct = 0) {
         struct ShardJob { int head; int sid; int nsh; uint64_t seed; };
         std::vector<ShardJob> jobs;
-        jobs.reserve(11);
+        jobs.reserve(21);
         auto add_h = [&](int h, bool en, int nsh) {
             if (!en) return;
             for (int s = 0; s < nsh; ++s) jobs.push_back({h, s, nsh, rng.next_u64() | 1ULL});
         };
-        add_h(2, has_k5,    4);
-        add_h(0, has_mid,   2);
-        add_h(1, has_d2,    2);
-        add_h(3, has_wide,  1);
-        add_h(4, has_wide2, 1);
+        add_h(2, has_k5,    8);
+        add_h(0, has_mid,   4);
+        add_h(1, has_d2,    4);
+        add_h(3, has_wide,  2);
+        add_h(4, has_wide2, 2);
         add_h(5, has_pyr,   1);
 
         const bool use_comb = (comb_pct > 0 && comb_T > 0);
@@ -695,6 +721,20 @@ struct StackedVisionTM {
             }
         }
 
+        std::vector<int> labels(B);
+        std::vector<const int*> cs_ptrs(B, nullptr);
+        std::vector<const ConvHead::ForwardCache*> hc[5];
+        for (int h = 0; h < 5; ++h) hc[h].resize(B);
+        for (int b = 0; b < B; ++b) {
+            labels[b] = imgs[b].label;
+            if (use_comb) cs_ptrs[b] = ws_arr[b].s2_scores.data();
+            hc[0][b] = &ws_arr[b].mid_c;
+            hc[1][b] = &ws_arr[b].d2_c;
+            hc[2][b] = &ws_arr[b].k5_c;
+            hc[3][b] = &ws_arr[b].wide_c;
+            hc[4][b] = &ws_arr[b].wide2_c;
+        }
+
         const int nj = static_cast<int>(jobs.size());
         const int nth = std::min(omp_get_max_threads(), nj);
         #pragma omp parallel num_threads(nth)
@@ -704,15 +744,15 @@ struct StackedVisionTM {
             for (int ji = 0; ji < nj; ++ji) {
                 const auto& jb = jobs[ji];
                 FastRNG hr(jb.seed);
-                for (int b = 0; b < B; ++b) {
-                    const int* cs = use_comb ? ws_arr[b].s2_scores.data() : nullptr;
-                    int ny = (jb.head < 5) ? fneg[static_cast<size_t>(jb.head) * B + b] : -1;
-                    if (jb.head == 0)      s2_mid.backward_and_update_shard(imgs[b].label, ws_arr[b].mid_c, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, ny);
-                    else if (jb.head == 1) s2_d2.backward_and_update_shard(imgs[b].label, ws_arr[b].d2_c, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, ny);
-                    else if (jb.head == 2) s2_k5.backward_and_update_shard(imgs[b].label, ws_arr[b].k5_c, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, ny);
-                    else if (jb.head == 3) s2_wide.backward_and_update_shard(imgs[b].label, ws_arr[b].wide_c, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, ny);
-                    else if (jb.head == 4) s2_wide2.backward_and_update_shard(imgs[b].label, ws_arr[b].wide2_c, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, ny);
-                    else if (jb.head == 5) s2_pyr.backward_and_update(imgs[b].label, ws_arr[b].pyr_c, hr, cs, comb_T, comb_pct);
+                const int* const* cs = use_comb ? cs_ptrs.data() : nullptr;
+                if (jb.head == 0)      s2_mid.backward_batch_shard(labels.data(), hc[0].data(), B, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, fneg.data() + 0 * B);
+                else if (jb.head == 1) s2_d2.backward_batch_shard(labels.data(), hc[1].data(), B, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, fneg.data() + 1 * B);
+                else if (jb.head == 2) s2_k5.backward_batch_shard(labels.data(), hc[2].data(), B, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, fneg.data() + 2 * B);
+                else if (jb.head == 3) s2_wide.backward_batch_shard(labels.data(), hc[3].data(), B, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, fneg.data() + 3 * B);
+                else if (jb.head == 4) s2_wide2.backward_batch_shard(labels.data(), hc[4].data(), B, hr, cs, comb_T, comb_pct, &tmp_p, jb.sid, jb.nsh, fneg.data() + 4 * B);
+                else if (jb.head == 5) {
+                    for (int b = 0; b < B; ++b)
+                        s2_pyr.backward_and_update(imgs[b].label, ws_arr[b].pyr_c, hr, use_comb ? ws_arr[b].s2_scores.data() : nullptr, comb_T, comb_pct);
                 }
             }
         }

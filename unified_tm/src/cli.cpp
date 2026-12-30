@@ -484,13 +484,16 @@ static int run_stacked_vision(const Args& a) {
 
     model.stage1.prepare_swa_weights();
     double s1_ev_1x = 0.0, s1_ev_tta = 0.0;
+    std::vector<int> eval_s1_scores(eval_pool.size() * static_cast<size_t>(tr_ds.num_classes), 0);
     {
         std::vector<VisionTM::Workspace> ev1_ws(a.threads);
         int ok1 = 0, okt = 0;
+        const int nc = tr_ds.num_classes;
         #pragma omp parallel for reduction(+:ok1,okt) schedule(static)
         for (int i = 0; i < static_cast<int>(eval_pool.size()); ++i) {
             int tid = omp_get_thread_num();
             if (model.stage1.forward(eval_pool[i], ev1_ws[tid], 0ULL, true, 0, 0ULL) == eval_pool[i].label) ++ok1;
+            std::copy_n(ev1_ws[tid].scores.data(), nc, eval_s1_scores.data() + static_cast<size_t>(i) * nc);
             if (a.tta > 1 && model.stage1.forward_tta(eval_pool[i], ev1_ws[tid], true, a.tta, flip, zero_border) == eval_pool[i].label) ++okt;
         }
         s1_ev_1x = 100.0 * ok1 / eval_pool.size();
@@ -542,15 +545,27 @@ static int run_stacked_vision(const Args& a) {
         if (pool.empty()) return -1.0;
         if (use_swa) model.prepare_stage2_swa();
         const int np = static_cast<int>(pool.size());
+        const int nc = sc.num_classes;
+        const bool use_cached_s1 = inc_skip && sc.use_stage1_skip && (&pool == &eval_pool);
         int ok_j = 0, ok_2 = 0;
         #pragma omp parallel for reduction(+:ok_j,ok_2) schedule(static)
         for (int i = 0; i < np; ++i) {
             int tid = omp_get_thread_num();
-            int pred = model.forward(pool[i], ev2_ws[tid], 0ULL, use_swa, inc_skip);
+            int pred = model.forward(pool[i], ev2_ws[tid], 0ULL, use_swa, use_cached_s1 ? false : inc_skip);
+            if (use_cached_s1) {
+                const int* s1r = eval_s1_scores.data() + static_cast<size_t>(i) * nc;
+                int best_y = 0, best_s = -2000000000;
+                for (int y = 0; y < nc; ++y) {
+                    int sj = ev2_ws[tid].joint_scores[y]
+                           + static_cast<int>((static_cast<int64_t>(s1r[y]) * sc.skip_num) / std::max(1, sc.skip_den));
+                    if (y == 0 || sj > best_s) { best_s = sj; best_y = y; }
+                }
+                pred = best_y;
+            }
             if (pred == pool[i].label) ++ok_j;
             if (s2_solo_out) {
                 int b2 = 0;
-                for (int y = 1; y < sc.num_classes; ++y)
+                for (int y = 1; y < nc; ++y)
                     if (ev2_ws[tid].s2_scores[y] > ev2_ws[tid].s2_scores[b2]) b2 = y;
                 if (b2 == pool[i].label) ++ok_2;
             }

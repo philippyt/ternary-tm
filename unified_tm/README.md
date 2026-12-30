@@ -7,8 +7,8 @@ Header-only C++17 library (`namespace ttm`) and CLI for ternary Tsetlin machines
 - `include/ttm/` - core library headers (`ClauseBank`, `ConvHead`, `PyramidHead`, `VisionTM`, `StackedVisionTM`, `SparseTM`, feature encoders, whitening, datasets)
 - `src/cli.cpp` - command-line runner (`stacked_vision`, `vision`, `text`)
 - `tests/test_ttm.cpp` - unit tests
-- `scripts/prepare_all_datasets.py` - downloads and packs datasets into `.utmi` / `.utms`
-- `build.ps1` - Windows MSVC + OpenMP + AVX2 build script
+- `scripts/prepare_all_data.py` - downloads and packs datasets into `.utmi` / `.utms`
+- `build.ps1` - Windows MSVC + OpenMP build script (AVX2 default, optional `-Avx512`)
 
 ## Build and Test
 
@@ -17,13 +17,20 @@ powershell -ExecutionPolicy Bypass -File .\unified_tm\build.ps1
 .\unified_tm\build\test_ttm.exe
 ```
 
+On AVX-512 CPUs, pass `-Avx512`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\unified_tm\build.ps1 -Avx512
+.\unified_tm\build\test_ttm.exe
+```
+
 ## Prepare Datasets
 
 ```powershell
-python unified_tm/scripts/prepare_all_datasets.py --dataset cifar10
-python unified_tm/scripts/prepare_all_datasets.py --dataset mnist
-python unified_tm/scripts/prepare_all_datasets.py --dataset imdb
-python unified_tm/scripts/prepare_all_datasets.py --dataset amazon_sales
+python unified_tm/scripts/prepare_all_data.py --dataset cifar10
+python unified_tm/scripts/prepare_all_data.py --dataset mnist
+python unified_tm/scripts/prepare_all_data.py --dataset imdb
+python unified_tm/scripts/prepare_all_data.py --dataset amazon_sales
 ```
 
 ## Usage

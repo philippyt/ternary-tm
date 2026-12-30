@@ -100,6 +100,24 @@ static void test_conv_head_avx2_vs_csa_and_ext_bp() {
     assert(c_avx.active_clauses == c_csa.active_clauses);
     assert(c_csa.active_clauses == c_ext.active_clauses);
     assert(c_avx.best_g == c_csa.best_g);
+
+    for (int C : {13, 32, 532}) {
+        TernaryMap m8;
+        m8.resize(8, 8, C);
+        for (int8_t& v : m8.data) v = static_cast<int8_t>(static_cast<int>(rng.bounded(3)) - 1);
+        ChannelPlane cp8;
+        cp8.build_stride1(m8);
+        for (int c = 0; c < C; ++c) {
+            const int8_t* dp = cp8.data.data() + static_cast<size_t>(c << 1) * cp8.plane_stride + cp8.pad_before;
+            const int8_t* dn = dp + cp8.plane_stride;
+            for (int p = 0; p < 64; ++p) {
+                int8_t v = m8.data[static_cast<size_t>(p) * C + c];
+                int8_t ep = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
+                int8_t en = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
+                assert(dp[p] == ep && dn[p] == en);
+            }
+        }
+    }
     std::cout << "[PASS] test_conv_head_avx2_vs_csa_and_ext_bp\n";
 }
 
@@ -224,9 +242,103 @@ static void test_sparse_tm() {
     std::cout << "[PASS] test_sparse_tm (" << ok << "/40)\n";
 }
 
+static void test_pool_2x2_nonsat_avx2_exact() {
+    FastRNG rng(314);
+    for (int C : {17, 32, 63, 532}) {
+        TernaryMap in, out;
+        in.resize(16, 16, C);
+        for (int8_t& v : in.data) v = static_cast<int8_t>(static_cast<int>(rng.bounded(3)) - 1);
+        pool_2x2_nonsat(in, out);
+        assert(out.H == 8 && out.W == 8 && out.C == C);
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                const int8_t* p00 = in.pixel_ptr(y * 2, x * 2);
+                const int8_t* p01 = in.pixel_ptr(y * 2, x * 2 + 1);
+                const int8_t* p10 = in.pixel_ptr(y * 2 + 1, x * 2);
+                const int8_t* p11 = in.pixel_ptr(y * 2 + 1, x * 2 + 1);
+                const int8_t* dst = out.pixel_ptr(y, x);
+                for (int c = 0; c < C; ++c) {
+                    int cp = (p00[c] > 0) + (p01[c] > 0) + (p10[c] > 0) + (p11[c] > 0);
+                    int cu = (p00[c] == 0) + (p01[c] == 0) + (p10[c] == 0) + (p11[c] == 0);
+                    int8_t ref = (cp >= 2) ? int8_t{1} : ((cp == 1 || cu >= 2) ? int8_t{0} : int8_t{-1});
+                    assert(dst[c] == ref);
+                }
+            }
+        }
+    }
+    std::cout << "[PASS] test_pool_2x2_nonsat_avx2_exact\n";
+}
+
+static void test_patch_encoder_avx2_4patch_exact() {
+    FastRNG rng(271);
+    std::vector<Image> imgs;
+    for (int i = 0; i < 40; ++i) imgs.push_back(make_synth_image(32, 32, 3, i % 4, rng));
+    std::vector<int> idxs(imgs.size());
+    std::iota(idxs.begin(), idxs.end(), 0);
+
+    WhitenedPatchEncoder enc;
+    enc.fit_unsupervised(imgs, idxs, 32, 4, true, 45, 0.1, 1, 24, 2000, 15, 47, true, rng, true, 175, true);
+    assert(enc.W64_feat == 2 && enc.ac_only_mode && enc.mis_pen == 1);
+
+    std::vector<TernaryPatch128> pbuf;
+    TernaryMap fast_map, ref_map;
+    enc.encode_to_16x16(imgs[5], pbuf, fast_map);
+
+    enc.ac_only_mode = false;
+    enc.encode_to_16x16(imgs[5], pbuf, ref_map);
+    assert(fast_map.H == ref_map.H && fast_map.W == ref_map.W && fast_map.C == ref_map.C);
+    assert(fast_map.data == ref_map.data);
+    std::cout << "[PASS] test_patch_encoder_avx2_4patch_exact\n";
+}
+
+static void test_conv_head_sparse_fires_and_shard() {
+    FastRNG rng(77);
+    TernaryMap m;
+    m.resize(16, 16, 32);
+    for (int8_t& v : m.data) v = static_cast<int8_t>(static_cast<int>(rng.bounded(3)) - 1);
+
+    ConvHead h1;
+    h1.init(4, 64, 16, 16, 32, 3, 1, rng, 1000, 128, 32, 16, 1, 2, 4, 6, 8, 1, 4, 75, true, 1);
+    for (int k = 0; k < h1.K; ++k) {
+        int len = h1.bank.sub_len[k];
+        int nl = (k < 32) ? 6 : 1;
+        for (int t = 0; t < nl; ++t) {
+            int j = static_cast<int>(rng.bounded(static_cast<uint32_t>(len)));
+            h1.bank.set_state_local(k, j, (rng.next_u32() & 1U) ? int8_t{24} : int8_t{-24});
+        }
+    }
+    ChannelPlane cp;
+    cp.build_stride1(m);
+    BitChannelPlane bp;
+    bp.build_stride1(m);
+
+    ConvHead::ForwardCache c_avx, c_csa;
+    int p_avx = h1.forward(m, cp, c_avx, 999ULL, false);
+    int p_csa = h1.forward_csa(m, bp, c_csa, 999ULL, false, nullptr);
+    assert(p_avx == p_csa);
+    assert(c_avx.class_scores == c_csa.class_scores);
+    assert(c_avx.active_clauses == c_csa.active_clauses);
+    assert(c_avx.best_g == c_csa.best_g);
+
+    ConvHead h2 = h1;
+    std::vector<ConvHead::ForwardCache> caches(4, c_csa);
+    std::vector<const ConvHead::ForwardCache*> cptrs(4);
+    std::vector<int> labels = {0, 1, 2, 3};
+    for (int b = 0; b < 4; ++b) cptrs[b] = &caches[b];
+    FastRNG ra(555), rb(555);
+    h1.backward_batch_shard(labels.data(), cptrs.data(), 4, ra);
+    h2.backward_batch_shard(labels.data(), cptrs.data(), 4, rb);
+    assert(h1.bank.states == h2.bank.states);
+    assert(h1.bank.inc_count == h2.bank.inc_count);
+    std::cout << "[PASS] test_conv_head_sparse_fires_and_shard\n";
+}
+
 int main() {
     test_clause_bank_kleene_and_subspace();
     test_conv_head_avx2_vs_csa_and_ext_bp();
+    test_pool_2x2_nonsat_avx2_exact();
+    test_patch_encoder_avx2_4patch_exact();
+    test_conv_head_sparse_fires_and_shard();
     test_vision_bit_pairs_and_zca_4row();
     test_stacked_vision_end_to_end();
     test_sparse_tm();

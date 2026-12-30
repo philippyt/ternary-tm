@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <omp.h>
@@ -65,6 +66,106 @@ struct WhitenedPatchEncoder {
         const int H = img.H, W = img.W, C = img.C;
         const int P = zca.P, half_p = P / 2, D_ac = zca.D_ac, D_pad = zca.D_pad;
         out_grid.resize(static_cast<size_t>(H) * W);
+        if (D_ac == 48 && D_pad == 48 && P == 4 && C == 3 && H <= 32 && W <= 32) {
+            const int pw = W + 4;
+            uint8_t pad[3][36 * 36];
+            for (int c = 0; c < 3; ++c) {
+                const uint8_t* cb = img.px.data() + static_cast<size_t>(c) * H * W;
+                for (int y = 0; y < H + 4; ++y) {
+                    const uint8_t* sr = cb + static_cast<size_t>(ZCAWhitener::reflect_idx(y - 2, H)) * W;
+                    uint8_t* dr = pad[c] + static_cast<size_t>(y) * pw;
+                    for (int x = 0; x < W + 4; ++x) dr[x] = sr[ZCAWhitener::reflect_idx(x - 2, W)];
+                }
+            }
+            const __m256i v_ones16  = _mm256_set1_epi16(1);
+            const __m256i v_neg1024 = _mm256_set1_epi16(-1024);
+            const __m256i v_pos1024 = _mm256_set1_epi16(1024);
+            const int16_t* wp = zca.W_q10.data();
+            const uint32_t veps = static_cast<uint32_t>(zca.var_eps);
+            const int t1 = zca.tau_q8, t2 = tau2_q8;
+            alignas(16) int32_t w4[4];
+            auto load_4x4 = [&](int c, int cy, int cx) -> __m256i {
+                const uint8_t* p = pad[c] + static_cast<size_t>(cy) * pw + cx;
+                int32_t r0, r1, r2, r3;
+                std::memcpy(&r0, p, 4);
+                std::memcpy(&r1, p + pw, 4);
+                std::memcpy(&r2, p + 2 * pw, 4);
+                std::memcpy(&r3, p + 3 * pw, 4);
+                return _mm256_cvtepu8_epi16(_mm_set_epi32(r3, r2, r1, r0));
+            };
+            auto hsum_epi32 = [](__m256i v) -> int {
+                __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+                s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+                s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+                return _mm_cvtsi128_si32(s);
+            };
+            for (int cy = 0; cy < H; ++cy) {
+                for (int cx = 0; cx < W; ++cx) {
+                    __m256i p0 = load_4x4(0, cy, cx);
+                    __m256i p1 = load_4x4(1, cy, cx);
+                    __m256i p2 = load_4x4(2, cy, cx);
+                    int sum_all = hsum_epi32(_mm256_madd_epi16(_mm256_add_epi16(_mm256_add_epi16(p0, p1), p2), v_ones16));
+                    int mu = (sum_all + 24) / 48;
+                    __m256i v_mu = _mm256_set1_epi16(static_cast<int16_t>(mu));
+                    __m256i d0 = _mm256_sub_epi16(p0, v_mu);
+                    __m256i d1 = _mm256_sub_epi16(p1, v_mu);
+                    __m256i d2 = _mm256_sub_epi16(p2, v_mu);
+                    uint32_t var_acc = static_cast<uint32_t>(hsum_epi32(
+                        _mm256_add_epi32(_mm256_add_epi32(_mm256_madd_epi16(d0, d0), _mm256_madd_epi16(d1, d1)),
+                                         _mm256_madd_epi16(d2, d2))));
+                    uint32_t std_i = isqrt32(var_acc / 48U + veps);
+                    int inv_std_q16 = static_cast<int>(65536U / std::max<uint32_t>(1U, std_i));
+                    __m256i v_inv = _mm256_set1_epi32(inv_std_q16);
+                    auto scale_16 = [&](__m256i d16) -> __m256i {
+                        __m256i lo = _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(d16)), v_inv), 8);
+                        __m256i hi = _mm256_srai_epi32(_mm256_mullo_epi32(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(d16, 1)), v_inv), 8);
+                        __m256i pk = _mm256_permute4x64_epi64(_mm256_packs_epi32(lo, hi), 0xD8);
+                        return _mm256_min_epi16(_mm256_max_epi16(pk, v_neg1024), v_pos1024);
+                    };
+                    __m256i vz0 = scale_16(d0);
+                    __m256i vz1 = scale_16(d1);
+                    __m256i vz2 = scale_16(d2);
+
+                    TernaryPatch128 tp;
+                    for (int j = 0; j < 48; j += 4) {
+                        const int16_t* r0 = wp + static_cast<size_t>(j + 0) * 48;
+                        const int16_t* r1 = wp + static_cast<size_t>(j + 1) * 48;
+                        const int16_t* r2 = wp + static_cast<size_t>(j + 2) * 48;
+                        const int16_t* r3 = wp + static_cast<size_t>(j + 3) * 48;
+                        __m256i a0 = _mm256_add_epi32(_mm256_add_epi32(
+                            _mm256_madd_epi16(vz0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r0))),
+                            _mm256_madd_epi16(vz1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r0 + 16)))),
+                            _mm256_madd_epi16(vz2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r0 + 32))));
+                        __m256i a1 = _mm256_add_epi32(_mm256_add_epi32(
+                            _mm256_madd_epi16(vz0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r1))),
+                            _mm256_madd_epi16(vz1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r1 + 16)))),
+                            _mm256_madd_epi16(vz2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r1 + 32))));
+                        __m256i a2 = _mm256_add_epi32(_mm256_add_epi32(
+                            _mm256_madd_epi16(vz0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r2))),
+                            _mm256_madd_epi16(vz1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r2 + 16)))),
+                            _mm256_madd_epi16(vz2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r2 + 32))));
+                        __m256i a3 = _mm256_add_epi32(_mm256_add_epi32(
+                            _mm256_madd_epi16(vz0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r3))),
+                            _mm256_madd_epi16(vz1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r3 + 16)))),
+                            _mm256_madd_epi16(vz2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r3 + 32))));
+                        __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+                        __m128i s4 = _mm_srai_epi32(_mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)), 10);
+                        _mm_store_si128(reinterpret_cast<__m128i*>(w4), s4);
+                        for (int q = 0; q < 4; ++q) {
+                            int w_q8 = w4[q];
+                            int jj = j + q;
+                            if (w_q8 > t1)       tp.pos[0] |= (1ULL << jj);
+                            else if (w_q8 < -t1) tp.neg[0] |= (1ULL << jj);
+                            int j2 = 48 + jj;
+                            if (w_q8 > t2)       tp.pos[j2 >> 6] |= (1ULL << (j2 & 63));
+                            else if (w_q8 < -t2) tp.neg[j2 >> 6] |= (1ULL << (j2 & 63));
+                        }
+                    }
+                    out_grid[static_cast<size_t>(cy) * W + cx] = tp;
+                }
+            }
+            return;
+        }
         alignas(32) int16_t z_q8[128] = {};
         int raw[128];
         for (int cy = 0; cy < H; ++cy) {
@@ -426,27 +527,51 @@ struct WhitenedPatchEncoder {
              + zca.W_q10.size() * sizeof(int16_t);
     }
 
+    static inline __m256i popcnt_u64x4_pair(__m256i a, __m256i b, __m256i lut, __m256i mask0f, __m256i zero) {
+        __m256i ca = _mm256_add_epi8(
+            _mm256_shuffle_epi8(lut, _mm256_and_si256(a, mask0f)),
+            _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(a, 4), mask0f)));
+        __m256i cb = _mm256_add_epi8(
+            _mm256_shuffle_epi8(lut, _mm256_and_si256(b, mask0f)),
+            _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(b, 4), mask0f)));
+        return _mm256_sad_epu8(_mm256_add_epi8(ca, cb), zero);
+    }
+
     void encode_to_16x16(const Image& img, std::vector<TernaryPatch128>& pbuf, TernaryMap& out16) const {
         encode_patches(img, pbuf);
         const int H = img.H, W = img.W, H2 = H / 2, W2 = W / 2;
         out16.resize(H2, W2, C_out);
 
-        std::vector<int> ii_c[3];
         const int iw = W + 1;
+        int ii_stack[3][33 * 33];
+        std::vector<int> ii_heap[3];
+        int* ii_ptr[3] = {nullptr, nullptr, nullptr};
         if (n_dc_map > 0) {
+            const bool use_stack = (H <= 32 && W <= 32);
             for (int c = 0; c < std::min(3, img.C); ++c) {
-                ii_c[c].assign(static_cast<size_t>(H + 1) * iw, 0);
+                if (use_stack) {
+                    ii_ptr[c] = ii_stack[c];
+                    std::fill_n(ii_ptr[c], iw, 0);
+                } else {
+                    ii_heap[c].assign(static_cast<size_t>(H + 1) * iw, 0);
+                    ii_ptr[c] = ii_heap[c].data();
+                }
                 const uint8_t* src = img.px.data() + static_cast<size_t>(c) * H * W;
                 for (int y = 0; y < H; ++y) {
                     int racc = 0;
-                    for (int x = 0; x < W; ++x) { racc += src[y * W + x]; ii_c[c][(y + 1) * iw + (x + 1)] = ii_c[c][y * iw + (x + 1)] + racc; }
+                    ii_ptr[c][(y + 1) * iw] = 0;
+                    for (int x = 0; x < W; ++x) {
+                        racc += src[y * W + x];
+                        ii_ptr[c][(y + 1) * iw + (x + 1)] = ii_ptr[c][y * iw + (x + 1)] + racc;
+                    }
                 }
             }
         }
         auto box_mean = [&](int c, int y0, int x0, int y1, int x1) -> int {
             y0 = std::max(0, y0); x0 = std::max(0, x0); y1 = std::min(H - 1, y1); x1 = std::min(W - 1, x1);
-            int s = ii_c[c][(y1 + 1) * iw + (x1 + 1)] - ii_c[c][y0 * iw + (x1 + 1)]
-                  - ii_c[c][(y1 + 1) * iw + x0]       + ii_c[c][y0 * iw + x0];
+            const int* ii = ii_ptr[c];
+            int s = ii[(y1 + 1) * iw + (x1 + 1)] - ii[y0 * iw + (x1 + 1)]
+                  - ii[(y1 + 1) * iw + x0]       + ii[y0 * iw + x0];
             return s / std::max(1, (y1 - y0 + 1) * (x1 - x0 + 1));
         };
         auto dual_trit = [](int v, int thr, int band) -> int8_t {
@@ -455,27 +580,73 @@ struct WhitenedPatchEncoder {
 
         const int n_rect = twin_pol ? (2 * M) : M;
         const bool fast_sym = ac_only_mode && (mis_pen == 1);
+        const bool use_avx2_4p = fast_sym && (W64_feat == 2);
+        const __m256i pop_lut = _mm256_setr_epi8(
+            0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,
+            0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4);
+        const __m256i mask0f = _mm256_set1_epi8(0x0F);
+        const __m256i vzero = _mm256_setzero_si256();
+        alignas(32) int64_t sc4[4];
+
         for (int by = 0; by < H2; ++by) {
             int y0 = by * 2, y1 = y0 + 1;
             for (int bx = 0; bx < W2; ++bx) {
                 int x0 = bx * 2, x1 = x0 + 1;
-                const TernaryPatch128 p00 = pbuf[static_cast<size_t>(y0) * W + x0];
-                const TernaryPatch128 p01 = pbuf[static_cast<size_t>(y0) * W + x1];
-                const TernaryPatch128 p10 = pbuf[static_cast<size_t>(y1) * W + x0];
-                const TernaryPatch128 p11 = pbuf[static_cast<size_t>(y1) * W + x1];
+                const TernaryPatch128& p00 = pbuf[static_cast<size_t>(y0) * W + x0];
+                const TernaryPatch128& p01 = pbuf[static_cast<size_t>(y0) * W + x1];
+                const TernaryPatch128& p10 = pbuf[static_cast<size_t>(y1) * W + x0];
+                const TernaryPatch128& p11 = pbuf[static_cast<size_t>(y1) * W + x1];
                 int8_t* dst = out16.pixel_ptr(by, bx);
-                for (int m = 0; m < M; ++m) {
-                    int s00 = eval_pos(m, p00), s01 = eval_pos(m, p01);
-                    int s10 = eval_pos(m, p10), s11 = eval_pos(m, p11);
-                    int mxp = std::max({s00, s01, s10, s11});
-                    int8_t tp = (mxp >= thr_hi_p[m]) ? int8_t{1} : ((mxp < thr_lo_p[m]) ? int8_t{-1} : int8_t{0});
-                    if (twin_pol) {
-                        int mxn = fast_sym ? -std::min({s00, s01, s10, s11})
-                                           : std::max({eval_neg_twin(m, p00), eval_neg_twin(m, p01), eval_neg_twin(m, p10), eval_neg_twin(m, p11)});
-                        dst[2 * m]     = tp;
-                        dst[2 * m + 1] = (mxn >= thr_hi_n[m]) ? int8_t{1} : ((mxn < thr_lo_n[m]) ? int8_t{-1} : int8_t{0});
-                    } else {
-                        dst[m] = tp;
+                if (use_avx2_4p) {
+                    const __m256i vp0 = _mm256_set_epi64x(static_cast<long long>(p11.pos[0]), static_cast<long long>(p10.pos[0]),
+                                                          static_cast<long long>(p01.pos[0]), static_cast<long long>(p00.pos[0]));
+                    const __m256i vn0 = _mm256_set_epi64x(static_cast<long long>(p11.neg[0]), static_cast<long long>(p10.neg[0]),
+                                                          static_cast<long long>(p01.neg[0]), static_cast<long long>(p00.neg[0]));
+                    const __m256i vp1 = _mm256_set_epi64x(static_cast<long long>(p11.pos[1]), static_cast<long long>(p10.pos[1]),
+                                                          static_cast<long long>(p01.pos[1]), static_cast<long long>(p00.pos[1]));
+                    const __m256i vn1 = _mm256_set_epi64x(static_cast<long long>(p11.neg[1]), static_cast<long long>(p10.neg[1]),
+                                                          static_cast<long long>(p01.neg[1]), static_cast<long long>(p00.neg[1]));
+                    const uint64_t* ip_base = inc_pos.data();
+                    const uint64_t* in_base = inc_neg.data();
+                    for (int m = 0; m < M; ++m) {
+                        const __m256i ip0 = _mm256_set1_epi64x(static_cast<long long>(ip_base[static_cast<size_t>(m) * 2]));
+                        const __m256i in0 = _mm256_set1_epi64x(static_cast<long long>(in_base[static_cast<size_t>(m) * 2]));
+                        const __m256i ip1 = _mm256_set1_epi64x(static_cast<long long>(ip_base[static_cast<size_t>(m) * 2 + 1]));
+                        const __m256i in1 = _mm256_set1_epi64x(static_cast<long long>(in_base[static_cast<size_t>(m) * 2 + 1]));
+                        __m256i mat0 = _mm256_or_si256(_mm256_and_si256(ip0, vp0), _mm256_and_si256(in0, vn0));
+                        __m256i mat1 = _mm256_or_si256(_mm256_and_si256(ip1, vp1), _mm256_and_si256(in1, vn1));
+                        __m256i mis0 = _mm256_or_si256(_mm256_and_si256(ip0, vn0), _mm256_and_si256(in0, vp0));
+                        __m256i mis1 = _mm256_or_si256(_mm256_and_si256(ip1, vn1), _mm256_and_si256(in1, vp1));
+                        __m256i diff = _mm256_sub_epi64(
+                            popcnt_u64x4_pair(mat0, mat1, pop_lut, mask0f, vzero),
+                            popcnt_u64x4_pair(mis0, mis1, pop_lut, mask0f, vzero));
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(sc4), diff);
+                        int s0 = static_cast<int>(sc4[0]), s1 = static_cast<int>(sc4[1]);
+                        int s2 = static_cast<int>(sc4[2]), s3 = static_cast<int>(sc4[3]);
+                        int mxp = std::max(std::max(s0, s1), std::max(s2, s3));
+                        int8_t tp = (mxp >= thr_hi_p[m]) ? int8_t{1} : ((mxp < thr_lo_p[m]) ? int8_t{-1} : int8_t{0});
+                        if (twin_pol) {
+                            int mxn = -std::min(std::min(s0, s1), std::min(s2, s3));
+                            dst[2 * m]     = tp;
+                            dst[2 * m + 1] = (mxn >= thr_hi_n[m]) ? int8_t{1} : ((mxn < thr_lo_n[m]) ? int8_t{-1} : int8_t{0});
+                        } else {
+                            dst[m] = tp;
+                        }
+                    }
+                } else {
+                    for (int m = 0; m < M; ++m) {
+                        int s00 = eval_pos(m, p00), s01 = eval_pos(m, p01);
+                        int s10 = eval_pos(m, p10), s11 = eval_pos(m, p11);
+                        int mxp = std::max({s00, s01, s10, s11});
+                        int8_t tp = (mxp >= thr_hi_p[m]) ? int8_t{1} : ((mxp < thr_lo_p[m]) ? int8_t{-1} : int8_t{0});
+                        if (twin_pol) {
+                            int mxn = fast_sym ? -std::min({s00, s01, s10, s11})
+                                               : std::max({eval_neg_twin(m, p00), eval_neg_twin(m, p01), eval_neg_twin(m, p10), eval_neg_twin(m, p11)});
+                            dst[2 * m]     = tp;
+                            dst[2 * m + 1] = (mxn >= thr_hi_n[m]) ? int8_t{1} : ((mxn < thr_lo_n[m]) ? int8_t{-1} : int8_t{0});
+                        } else {
+                            dst[m] = tp;
+                        }
                     }
                 }
                 if (n_dc_map > 0 && img.C >= 3) {

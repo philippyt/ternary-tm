@@ -214,17 +214,6 @@ struct ViewBranch {
         return s;
     }
 
-    void backward_head(int h, int tl, const Workspace& bws, FastRNG& hrng,
-                       const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0,
-                       std::vector<int8_t>* tmp_p = nullptr) {
-        if (h == 0 && has_hires)       hires_head.backward_and_update(tl, bws.hires_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
-        else if (h == 1 && has_hires2) hires2_head.backward_and_update(tl, bws.hires2_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
-        else if (h == 2 && has_mid)    mid_head.backward_and_update(tl, bws.mid_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
-        else if (h == 3 && has_coarse) coarse_head.backward_and_update(tl, bws.coarse_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
-        else if (h == 4 && has_wide)   wide_head.backward_and_update(tl, bws.wide_c, hrng, comb_scores, T_comb, comb_pct, tmp_p);
-        else if (h == 5 && has_pyr)    pyr_head.backward_and_update(tl, bws.pyr_c, hrng, comb_scores, T_comb, comb_pct);
-    }
-
     void tm_refine_head(int h, int y, bool is_pos, const Workspace& bws,
                         uint32_t p_num, uint32_t p_den, int w_max_lim, FastRNG& hrng) {
         if (h == 0 && has_hires)       hires_head.update_tm_weights(y, is_pos, bws.hires_c, p_num, p_den, w_max_lim, hrng);
@@ -534,6 +523,14 @@ struct VisionTM {
         std::vector<uint64_t> h_seeds(total_h);
         for (int h = 0; h < total_h; ++h) h_seeds[h] = rng.next_u64();
 
+        std::vector<int> labels(bN);
+        const bool use_comb = (comb_pct > 0 && T_comb > 0);
+        std::vector<const int*> cs_ptrs(bN, nullptr);
+        for (int b = 0; b < bN; ++b) {
+            labels[b] = imgs[b].label;
+            if (use_comb) cs_ptrs[b] = ws_arr[b].scores.data();
+        }
+
         std::vector<int> job_order;
         job_order.reserve(total_h);
         for (int h = 0; h < 6; ++h) {
@@ -544,15 +541,33 @@ struct VisionTM {
         #pragma omp parallel num_threads(nth)
         {
             std::vector<int8_t> tmp_p;
+            std::vector<const ConvHead::ForwardCache*> cbuf(bN);
             #pragma omp for schedule(dynamic, 1)
             for (int ji = 0; ji < total_h; ++ji) {
                 int hi = job_order[ji];
                 int br_i = hi / 6;
                 int h = hi % 6;
                 FastRNG hrng(h_seeds[hi]);
-                for (int b = 0; b < bN; ++b) {
-                    const int* cs = (comb_pct > 0 && T_comb > 0) ? ws_arr[b].scores.data() : nullptr;
-                    branches[br_i].backward_head(h, imgs[b].label, ws_arr[b].br[br_i], hrng, cs, T_comb, comb_pct, &tmp_p);
+                auto& br = branches[br_i];
+                const int* const* cs = use_comb ? cs_ptrs.data() : nullptr;
+                if (h == 0 && br.has_hires) {
+                    for (int b = 0; b < bN; ++b) cbuf[b] = &ws_arr[b].br[br_i].hires_c;
+                    br.hires_head.backward_batch_shard(labels.data(), cbuf.data(), bN, hrng, cs, T_comb, comb_pct, &tmp_p);
+                } else if (h == 1 && br.has_hires2) {
+                    for (int b = 0; b < bN; ++b) cbuf[b] = &ws_arr[b].br[br_i].hires2_c;
+                    br.hires2_head.backward_batch_shard(labels.data(), cbuf.data(), bN, hrng, cs, T_comb, comb_pct, &tmp_p);
+                } else if (h == 2 && br.has_mid) {
+                    for (int b = 0; b < bN; ++b) cbuf[b] = &ws_arr[b].br[br_i].mid_c;
+                    br.mid_head.backward_batch_shard(labels.data(), cbuf.data(), bN, hrng, cs, T_comb, comb_pct, &tmp_p);
+                } else if (h == 3 && br.has_coarse) {
+                    for (int b = 0; b < bN; ++b) cbuf[b] = &ws_arr[b].br[br_i].coarse_c;
+                    br.coarse_head.backward_batch_shard(labels.data(), cbuf.data(), bN, hrng, cs, T_comb, comb_pct, &tmp_p);
+                } else if (h == 4 && br.has_wide) {
+                    for (int b = 0; b < bN; ++b) cbuf[b] = &ws_arr[b].br[br_i].wide_c;
+                    br.wide_head.backward_batch_shard(labels.data(), cbuf.data(), bN, hrng, cs, T_comb, comb_pct, &tmp_p);
+                } else if (h == 5 && br.has_pyr) {
+                    for (int b = 0; b < bN; ++b)
+                        br.pyr_head.backward_and_update(imgs[b].label, ws_arr[b].br[br_i].pyr_c, hrng, use_comb ? ws_arr[b].scores.data() : nullptr, T_comb, comb_pct);
                 }
             }
         }

@@ -23,6 +23,31 @@ inline void compute_loc_tags(int oy, int ox, int oH, int oW, int8_t loc[6]) {
     loc[5] = (loc[1] == loc[3]) ? 1 : -1;
 }
 
+static inline void transpose_8x8_u8(const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3,
+                                    const uint8_t* p4, const uint8_t* p5, const uint8_t* p6, const uint8_t* p7,
+                                    uint64_t out_rows[8]) {
+    __m128i t0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0)),
+                                   _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1)));
+    __m128i t1 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2)),
+                                   _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p3)));
+    __m128i t2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p4)),
+                                   _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p5)));
+    __m128i t3 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p6)),
+                                   _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p7)));
+    __m128i s0 = _mm_unpacklo_epi16(t0, t1), s1 = _mm_unpackhi_epi16(t0, t1);
+    __m128i s2 = _mm_unpacklo_epi16(t2, t3), s3 = _mm_unpackhi_epi16(t2, t3);
+    __m128i u0 = _mm_unpacklo_epi32(s0, s2), u1 = _mm_unpackhi_epi32(s0, s2);
+    __m128i u2 = _mm_unpacklo_epi32(s1, s3), u3 = _mm_unpackhi_epi32(s1, s3);
+    out_rows[0] = static_cast<uint64_t>(_mm_cvtsi128_si64(u0));
+    out_rows[1] = static_cast<uint64_t>(_mm_extract_epi64(u0, 1));
+    out_rows[2] = static_cast<uint64_t>(_mm_cvtsi128_si64(u1));
+    out_rows[3] = static_cast<uint64_t>(_mm_extract_epi64(u1, 1));
+    out_rows[4] = static_cast<uint64_t>(_mm_cvtsi128_si64(u2));
+    out_rows[5] = static_cast<uint64_t>(_mm_extract_epi64(u2, 1));
+    out_rows[6] = static_cast<uint64_t>(_mm_cvtsi128_si64(u3));
+    out_rows[7] = static_cast<uint64_t>(_mm_extract_epi64(u3, 1));
+}
+
 struct ChannelPlane {
     int H = 0, W = 0, C = 0;
     int sH = 0, sW = 0, G = 0;
@@ -46,14 +71,52 @@ struct ChannelPlane {
         const int ps = plane_stride;
         const int pb = pad_before;
         const int8_t* mdata = m.data.data();
-        for (int c = 0; c < n_ch; ++c) {
-            int8_t* dp = base + static_cast<size_t>(c << 1) * ps + pb;
-            int8_t* dn = dp + ps;
-            const int8_t* src = mdata + c;
-            for (int p = 0; p < G; ++p) {
-                int8_t v = src[static_cast<size_t>(p) * n_ch];
-                dp[p] = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
-                dn[p] = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
+        const __m128i vzero = _mm_setzero_si128();
+        const __m128i vone  = _mm_set1_epi8(1);
+        const __m128i vneg2 = _mm_set1_epi8(-2);
+
+        int p = 0;
+        for (; p + 8 <= G; p += 8) {
+            const uint8_t* r0 = reinterpret_cast<const uint8_t*>(mdata + static_cast<size_t>(p + 0) * n_ch);
+            const uint8_t* r1 = r0 + n_ch;
+            const uint8_t* r2 = r1 + n_ch;
+            const uint8_t* r3 = r2 + n_ch;
+            const uint8_t* r4 = r3 + n_ch;
+            const uint8_t* r5 = r4 + n_ch;
+            const uint8_t* r6 = r5 + n_ch;
+            const uint8_t* r7 = r6 + n_ch;
+            int c = 0;
+            for (; c + 8 <= n_ch; c += 8) {
+                uint64_t tr[8];
+                transpose_8x8_u8(r0 + c, r1 + c, r2 + c, r3 + c, r4 + c, r5 + c, r6 + c, r7 + c, tr);
+                for (int dc = 0; dc < 8; ++dc) {
+                    __m128i v = _mm_cvtsi64_si128(static_cast<long long>(tr[dc]));
+                    __m128i gt = _mm_cmpgt_epi8(v, vzero);
+                    __m128i lt = _mm_cmpgt_epi8(vzero, v);
+                    __m128i rp = _mm_or_si128(_mm_and_si128(gt, vone), _mm_and_si128(lt, vneg2));
+                    __m128i rn = _mm_or_si128(_mm_and_si128(lt, vone), _mm_and_si128(gt, vneg2));
+                    int8_t* dp = base + static_cast<size_t>((c + dc) << 1) * ps + pb + p;
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(dp), rp);
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(dp + ps), rn);
+                }
+            }
+            for (; c < n_ch; ++c) {
+                int8_t* dp = base + static_cast<size_t>(c << 1) * ps + pb + p;
+                int8_t* dn = dp + ps;
+                for (int dp_i = 0; dp_i < 8; ++dp_i) {
+                    int8_t v = mdata[static_cast<size_t>(p + dp_i) * n_ch + c];
+                    dp[dp_i] = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
+                    dn[dp_i] = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
+                }
+            }
+        }
+        for (; p < G; ++p) {
+            const int8_t* row = mdata + static_cast<size_t>(p) * n_ch;
+            for (int c = 0; c < n_ch; ++c) {
+                int8_t v = row[c];
+                int8_t* dp = base + static_cast<size_t>(c << 1) * ps + pb + p;
+                dp[0]  = (v > 0) ? int8_t{1} : ((v < 0) ? int8_t{-2} : int8_t{0});
+                dp[ps] = (v < 0) ? int8_t{1} : ((v > 0) ? int8_t{-2} : int8_t{0});
             }
         }
     }
@@ -758,8 +821,69 @@ struct ConvHead {
 
         const bool do_drop = is_train && (drop_num > 0 && drop_den > 1);
         FastRNG local_rng(sample_seed ? sample_seed : 1ULL);
-        uint32_t fmasks[8];
 
+        auto record_fire = [&](int k, int cnt, int fg, const uint32_t fmasks[8]) {
+            if (cnt <= 0) return;
+            cache.clause_fired[k] = 1;
+            cache.active_clauses.push_back(k);
+            if (is_train && cnt > 1) {
+                int pick = static_cast<int>(local_rng.bounded(static_cast<uint32_t>(cnt)));
+                int chosen = fg;
+                for (int b = 0; b < n_blk; ++b) {
+                    uint32_t m = fmasks[b];
+                    int pc = popcnt32(m);
+                    if (pick < pc) {
+                        while (pick-- > 0) m &= m - 1U;
+                        chosen = b * 32 + ctz32(m);
+                        break;
+                    }
+                    pick -= pc;
+                }
+                cache.best_g[k] = static_cast<int16_t>(chosen);
+            } else {
+                cache.best_g[k] = static_cast<int16_t>(fg >= 0 ? fg : first_valid_g);
+            }
+        };
+
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+        uint32_t fmasks0[8], fmasks1[8];
+        int pending_k = -1;
+        auto flush_one = [&](int k) {
+            uint8_t* qout = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+            int fg = -1;
+            int cnt = bank.eval_clause_csa_exact(k, bp_out, valid_masks64, quad_mask64, n_pos, first_valid_g,
+                                                 grade_cap, quad_cap, global_cap, qout,
+                                                 is_train ? fmasks0 : nullptr, &fg);
+            record_fire(k, cnt, fg, fmasks0);
+        };
+        for (int k = 0; k < K; ++k) {
+            if (do_drop && drop_clause_skip(sample_seed, k, drop_num, drop_den)) {
+                cache.clause_dropped[k] = 1;
+                continue;
+            }
+            if (bank.inc_count[k] == 0) {
+                if (pending_k >= 0) { flush_one(pending_k); pending_k = -1; }
+                flush_one(k);
+                continue;
+            }
+            if (pending_k < 0) {
+                pending_k = k;
+            } else {
+                uint8_t* q0 = cache.clause_quad.data() + static_cast<size_t>(pending_k) * Q_BINS;
+                uint8_t* q1 = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
+                int fg0 = -1, fg1 = -1, cnt0 = 0, cnt1 = 0;
+                bank.eval_clause_csa_pair_avx512(pending_k, k, bp_out, valid_masks64, quad_mask64,
+                                                 grade_cap, quad_cap, global_cap, q0, q1,
+                                                 is_train ? fmasks0 : nullptr, is_train ? fmasks1 : nullptr,
+                                                 &fg0, &fg1, cnt0, cnt1);
+                record_fire(pending_k, cnt0, fg0, fmasks0);
+                record_fire(k, cnt1, fg1, fmasks1);
+                pending_k = -1;
+            }
+        }
+        if (pending_k >= 0) flush_one(pending_k);
+#else
+        uint32_t fmasks[8];
         for (int k = 0; k < K; ++k) {
             if (do_drop && drop_clause_skip(sample_seed, k, drop_num, drop_den)) {
                 cache.clause_dropped[k] = 1;
@@ -770,28 +894,9 @@ struct ConvHead {
             int cnt = bank.eval_clause_csa_exact(k, bp_out, valid_masks64, quad_mask64, n_pos, first_valid_g,
                                                  grade_cap, quad_cap, global_cap, qout,
                                                  is_train ? fmasks : nullptr, &fg);
-            if (cnt > 0) {
-                cache.clause_fired[k] = 1;
-                cache.active_clauses.push_back(k);
-                if (is_train && cnt > 1) {
-                    int pick = static_cast<int>(local_rng.bounded(static_cast<uint32_t>(cnt)));
-                    int chosen = fg;
-                    for (int b = 0; b < n_blk; ++b) {
-                        uint32_t m = fmasks[b];
-                        int pc = popcnt32(m);
-                        if (pick < pc) {
-                            while (pick-- > 0) m &= m - 1U;
-                            chosen = b * 32 + ctz32(m);
-                            break;
-                        }
-                        pick -= pc;
-                    }
-                    cache.best_g[k] = static_cast<int16_t>(chosen);
-                } else {
-                    cache.best_g[k] = static_cast<int16_t>(fg >= 0 ? fg : first_valid_g);
-                }
-            }
+            record_fire(k, cnt, fg, fmasks);
         }
+#endif
         return score_from_active(cache, use_swa);
     }
 
@@ -901,27 +1006,31 @@ struct ConvHead {
         }
     }
 
-    void backward_and_update_shard(int true_label, const ForwardCache& cache, FastRNG& rng,
-                                   const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0,
-                                   std::vector<int8_t>* tmp_p_buf = nullptr,
-                                   int shard_id = 0, int n_shards = 1, int forced_neg_y = -1) {
+    void backward_batch_shard(const int* true_labels, const ForwardCache* const* caches, int B, FastRNG& rng,
+                              const int* const* comb_scores_arr = nullptr, int T_comb = 0, int comb_pct = 0,
+                              std::vector<int8_t>* tmp_p_buf = nullptr,
+                              int shard_id = 0, int n_shards = 1, const int* forced_neg_arr = nullptr) {
         const int T = T_margin;
         const int denom = 2 * T;
-        const bool use_comb = (comb_scores != nullptr && T_comb > 0 && comb_pct > 0);
+        const bool use_comb = (comb_scores_arr != nullptr && T_comb > 0 && comb_pct > 0);
         std::vector<int8_t> local_tmp;
         std::vector<int8_t>& tmp_p = tmp_p_buf ? *tmp_p_buf : local_tmp;
         const int k0 = (n_shards <= 1) ? 0 : (K * shard_id) / n_shards;
         const int k1 = (n_shards <= 1) ? K : (K * (shard_id + 1)) / n_shards;
         const int budget2 = (bank.max_included > 0) ? (bank.max_included + 2) : 0;
 
-        auto update_class = [&](int y, bool is_pos) {
+        struct ClassEvent { int b; bool is_pos; bool always_fire; uint32_t p_thresh; };
+        std::vector<std::vector<ClassEvent>> cls_events(num_classes);
+
+        auto register_class = [&](int b, int y, bool is_pos) {
+            const ForwardCache& cache = *caches[b];
             uint32_t prob_num = 0, prob_den = static_cast<uint32_t>(denom);
             if (!use_comb) {
                 int s = std::clamp(cache.class_scores[y], -T, T);
                 prob_num = static_cast<uint32_t>(is_pos ? (T - s) : (T + s));
             } else {
                 int sh = std::clamp(cache.class_scores[y], -T, T);
-                int sc = std::clamp(comb_scores[y], -T_comb, T_comb);
+                int sc = std::clamp(comb_scores_arr[b][y], -T_comb, T_comb);
                 int64_t ph = (static_cast<int64_t>(is_pos ? (T - sh) : (T + sh)) * 1024LL) / (2LL * T);
                 int64_t pc = (static_cast<int64_t>(is_pos ? (T_comb - sc) : (T_comb + sc)) * 1024LL) / (2LL * T_comb);
                 int64_t pe = (pc * comb_pct + ph * (100 - comb_pct) + 50) / 100;
@@ -931,15 +1040,17 @@ struct ConvHead {
             if (prob_num == 0) return;
 
             if (shard_id == 0 && rng.bernoulli(prob_num, prob_den)) {
-                int b_delta = is_pos ? 1 : -1;
-                bias[y] = std::clamp(bias[y] + b_delta, -T * 2, T * 2);
+                bias[y] = std::clamp(bias[y] + (is_pos ? 1 : -1), -T * 2, T * 2);
             }
 
             const bool always_fire = (prob_num >= prob_den);
             const uint32_t p_thresh = always_fire ? 0xFFFFFFFFU
                                     : static_cast<uint32_t>((static_cast<uint64_t>(prob_num) << 32) / prob_den);
-            for (int k : cache.active_clauses) {
-                if (k < k0 || k >= k1) continue;
+            auto it_begin = (k0 == 0) ? cache.active_clauses.begin()
+                                      : std::lower_bound(cache.active_clauses.begin(), cache.active_clauses.end(), k0);
+            for (auto it = it_begin; it != cache.active_clauses.end(); ++it) {
+                int k = *it;
+                if (k >= k1) break;
                 if (always_fire || rng.next_u32() < p_thresh) {
                     const uint8_t* qv = cache.clause_quad.data() + static_cast<size_t>(k) * Q_BINS;
                     int16_t* wb = W.data() + static_cast<size_t>(k) * Q_BINS * C_PAD;
@@ -952,39 +1063,103 @@ struct ConvHead {
                     }
                 }
             }
+            cls_events[y].push_back({b, is_pos, always_fire, p_thresh});
+        };
 
-            const TernaryMap& imap = *cache.in_map_ptr;
-            const int8_t* mdata = imap.data.data();
-            const int mH = imap.H, mW = imap.W, mC = imap.C;
-            const int8_t* fdy = feat_dy.data();
-            const int8_t* fdx = feat_dx.data();
-            const int16_t* fch = feat_ch.data();
+        for (int b = 0; b < B; ++b) {
+            const int tl = true_labels[b];
+            register_class(b, tl, true);
 
-            for (int k : class_clauses[y]) {
-                if (k < k0 || k >= k1) continue;
+            const int* rank_scores = use_comb ? comb_scores_arr[b] : caches[b]->class_scores.data();
+            int hardest_wrong = (tl + 1) % num_classes;
+            int second_wrong  = (tl + 2) % num_classes;
+            int hardest_s = -2000000000, second_s = -2000000000;
+            for (int y = 0; y < num_classes; ++y) {
+                if (y == tl) continue;
+                int sc = rank_scores[y];
+                if (sc > hardest_s) {
+                    second_s = hardest_s; second_wrong = hardest_wrong;
+                    hardest_s = sc; hardest_wrong = y;
+                } else if (sc > second_s) {
+                    second_s = sc; second_wrong = y;
+                }
+            }
+            int neg_y = (forced_neg_arr && forced_neg_arr[b] >= 0) ? forced_neg_arr[b] : hardest_wrong;
+            if ((!forced_neg_arr || forced_neg_arr[b] < 0) && static_cast<int>(rng.bounded(100)) >= neg_hard_pct) {
+                int r = static_cast<int>(rng.bounded(static_cast<uint32_t>(num_classes - 1)));
+                neg_y = (r >= tl) ? (r + 1) : r;
+            }
+            register_class(b, neg_y, false);
+            if (num_classes >= 50 && second_wrong != neg_y) {
+                register_class(b, second_wrong, false);
+            }
+        }
+
+        const int8_t* fdy = feat_dy.data();
+        const int8_t* fdx = feat_dx.data();
+        const int16_t* fch = feat_ch.data();
+
+        for (int k = k0; k < k1; ++k) {
+            const auto& evs = cls_events[owner_class[k]];
+            if (evs.empty()) continue;
+            const int8_t pol = owner_pol[k];
+            for (const auto& ev : evs) {
+                const ForwardCache& cache = *caches[ev.b];
                 if (cache.clause_dropped[k]) continue;
-                if (!always_fire && rng.next_u32() >= p_thresh) continue;
-                int8_t pol = owner_pol[k];
+                if (!ev.always_fire && rng.next_u32() >= ev.p_thresh) continue;
                 uint8_t fired = cache.clause_fired[k];
-                bool do_t1 = (is_pos && pol > 0) || (!is_pos && pol < 0);
+                bool do_t1 = (ev.is_pos && pol > 0) || (!ev.is_pos && pol < 0);
                 if (do_t1 && !fired) {
                     bank.feedback_type1_avx2(k, 0, nullptr, rng);
                 } else if (fired) {
                     if (!do_t1 && budget2 > 0 && bank.inc_count[k] >= budget2) continue;
                     int g = cache.best_g[k];
                     int oy = grid_oy[g], ox = grid_ox[g];
+                    const TernaryMap& imap = *cache.in_map_ptr;
                     if (do_t1 && bank.max_included > 0 && bank.inc_count[k] >= bank.max_included) {
                         int cy = sy + oy * stride, cx = sx + ox * stride;
                         int8_t loc[6];
                         compute_loc_tags(oy, ox, oH, oW, loc);
-                        auto get_z = [&](int gf) -> int8_t {
-                            int16_t c = fch[gf];
-                            if (c < 0) return loc[-c - 1];
-                            int py = cy + fdy[gf], px = cx + fdx[gf];
-                            return (py >= 0 && py < mH && px >= 0 && px < mW)
-                                 ? mdata[(static_cast<size_t>(py) * mW + px) * mC + c] : int8_t{0};
-                        };
-                        bank.feedback_type1_sparse_fn(k, get_z, rng);
+                        const int mH = imap.H, mW = imap.W;
+                        const int C_half = C_in / 2;
+                        const int H_dim = K_patch * K_patch * C_half;
+                        if (K_patch <= 5 && C_half > 0) {
+                            const int half_k = K_patch / 2;
+                            const int8_t* pix_ptrs[25];
+                            int pi = 0;
+                            for (int dy = -half_k; dy <= half_k; ++dy) {
+                                int py = cy + dy * dilation;
+                                for (int dx = -half_k; dx <= half_k; ++dx) {
+                                    int px = cx + dx * dilation;
+                                    pix_ptrs[pi++] = (py >= 0 && py < mH && px >= 0 && px < mW)
+                                                   ? imap.pixel_ptr(py, px) : nullptr;
+                                }
+                            }
+                            auto get_z = [&](int gf) -> int8_t {
+                                if (gf < H_dim) {
+                                    int pix = gf / C_half;
+                                    const int8_t* pp = pix_ptrs[pix];
+                                    return pp ? pp[gf - pix * C_half] : int8_t{0};
+                                }
+                                if (gf < H_dim + 6) return loc[gf - H_dim];
+                                int loc_f = gf - H_dim - 6;
+                                int pix = loc_f / C_half;
+                                const int8_t* pp = pix_ptrs[pix];
+                                return pp ? pp[C_half + (loc_f - pix * C_half)] : int8_t{0};
+                            };
+                            bank.feedback_type1_sparse_fn(k, get_z, rng);
+                        } else {
+                            const int8_t* mdata = imap.data.data();
+                            const int mC = imap.C;
+                            auto get_z = [&](int gf) -> int8_t {
+                                int16_t c = fch[gf];
+                                if (c < 0) return loc[-c - 1];
+                                int py = cy + fdy[gf], px = cx + fdx[gf];
+                                return (py >= 0 && py < mH && px >= 0 && px < mW)
+                                     ? mdata[(static_cast<size_t>(py) * mW + px) * mC + c] : int8_t{0};
+                            };
+                            bank.feedback_type1_sparse_fn(k, get_z, rng);
+                        }
                         continue;
                     }
                     if (static_cast<int>(tmp_p.size()) != D_total) tmp_p.resize(D_total);
@@ -995,39 +1170,7 @@ struct ConvHead {
                     else bank.feedback_type2_avx2(k, tmp_p.data(), rng);
                 }
             }
-        };
-
-        update_class(true_label, true);
-
-        const int* rank_scores = use_comb ? comb_scores : cache.class_scores.data();
-        int hardest_wrong = (true_label + 1) % num_classes;
-        int second_wrong  = (true_label + 2) % num_classes;
-        int hardest_s = -2000000000, second_s = -2000000000;
-        for (int y = 0; y < num_classes; ++y) {
-            if (y == true_label) continue;
-            int sc = rank_scores[y];
-            if (sc > hardest_s) {
-                second_s = hardest_s; second_wrong = hardest_wrong;
-                hardest_s = sc; hardest_wrong = y;
-            } else if (sc > second_s) {
-                second_s = sc; second_wrong = y;
-            }
         }
-        int neg_y = (forced_neg_y >= 0) ? forced_neg_y : hardest_wrong;
-        if (forced_neg_y < 0 && static_cast<int>(rng.bounded(100)) >= neg_hard_pct) {
-            int r = static_cast<int>(rng.bounded(static_cast<uint32_t>(num_classes - 1)));
-            neg_y = (r >= true_label) ? (r + 1) : r;
-        }
-        update_class(neg_y, false);
-        if (num_classes >= 50 && second_wrong != neg_y) {
-            update_class(second_wrong, false);
-        }
-    }
-
-    void backward_and_update(int true_label, const ForwardCache& cache, FastRNG& rng,
-                             const int* comb_scores = nullptr, int T_comb = 0, int comb_pct = 0,
-                             std::vector<int8_t>* tmp_p_buf = nullptr) {
-        backward_and_update_shard(true_label, cache, rng, comb_scores, T_comb, comb_pct, tmp_p_buf, 0, 1, -1);
     }
 
     size_t compact_inference_bytes() const {

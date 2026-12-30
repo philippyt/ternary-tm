@@ -18,6 +18,7 @@ struct ClauseBank {
     static constexpr int8_t INC_THRESH = 16;
     static constexpr int8_t MIN_STATE  = -64;
     static constexpr int8_t MAX_STATE  =  63;
+    static constexpr uint8_t LIT_NONE  = 255;
 
     int K = 0;
     int D = 0;
@@ -32,7 +33,7 @@ struct ClauseBank {
     std::vector<int> sub_len;
     std::vector<size_t> state_base;
     std::vector<int8_t> states;
-    std::vector<int16_t> lit_pos;
+    std::vector<uint8_t> lit_pos;
     std::vector<uint16_t> inc_count;
     std::vector<uint16_t> flat_lits;
 
@@ -62,7 +63,7 @@ struct ClauseBank {
         abstain_num = abs_num;
         abstain_den = abs_den;
         int raw_cap = (max_inc > 0) ? (max_inc + 8) : std::max(16, D);
-        lit_cap = (raw_cap + 7) & ~7;
+        lit_cap = std::min(254, (raw_cap + 7) & ~7);
 
         sub_off.resize(K);
         sub_len.resize(K);
@@ -76,7 +77,7 @@ struct ClauseBank {
         }
 
         states.resize(tot_states);
-        lit_pos.assign(tot_states, -1);
+        lit_pos.assign(tot_states, LIT_NONE);
         inc_count.assign(K, 0);
         flat_lits.assign(static_cast<size_t>(K) * lit_cap, 0);
 
@@ -94,30 +95,30 @@ struct ClauseBank {
     inline void sync_arm_transition(int k, int local_j, uint8_t old_arm, uint8_t new_arm) {
         if (old_arm == new_arm) return;
         const int global_f = sub_off[k] + local_j;
-        int16_t* lp = lit_pos.data() + state_base[k];
+        uint8_t* lp = lit_pos.data() + state_base[k];
         uint16_t* lits = clause_lits_ptr(k);
         uint16_t& cnt = inc_count[k];
 
         if (old_arm != ARM_IGN && new_arm == ARM_IGN) {
-            int16_t idx = lp[local_j];
-            if (idx >= 0) {
+            uint8_t idx = lp[local_j];
+            if (idx != LIT_NONE) {
                 --cnt;
                 uint16_t last_code = lits[cnt];
                 lits[idx] = last_code;
                 int last_local = static_cast<int>(last_code >> 1) - sub_off[k];
                 lp[last_local] = idx;
-                lp[local_j] = -1;
+                lp[local_j] = LIT_NONE;
             }
         } else if (old_arm == ARM_IGN && new_arm != ARM_IGN) {
             if (static_cast<int>(cnt) < lit_cap) {
                 uint16_t code = static_cast<uint16_t>((static_cast<uint32_t>(global_f) << 1) | (new_arm == ARM_NEG ? 1U : 0U));
-                lp[local_j] = static_cast<int16_t>(cnt);
+                lp[local_j] = static_cast<uint8_t>(cnt);
                 lits[cnt] = code;
                 ++cnt;
             }
         } else {
-            int16_t idx = lp[local_j];
-            if (idx >= 0) {
+            uint8_t idx = lp[local_j];
+            if (idx != LIT_NONE) {
                 lits[idx] = static_cast<uint16_t>((static_cast<uint32_t>(global_f) << 1) | (new_arm == ARM_NEG ? 1U : 0U));
             }
         }
@@ -133,12 +134,12 @@ struct ClauseBank {
 
     void reset_clause(int k, FastRNG& rng, int init_radius = 12) {
         int8_t* st = states.data() + state_base[k];
-        int16_t* lp = lit_pos.data() + state_base[k];
+        uint8_t* lp = lit_pos.data() + state_base[k];
         int len = sub_len[k];
         uint32_t span = static_cast<uint32_t>(2 * init_radius + 1);
         for (int j = 0; j < len; ++j) {
             st[j] = static_cast<int8_t>(static_cast<int>(rng.bounded(span)) - init_radius);
-            lp[j] = -1;
+            lp[j] = LIT_NONE;
         }
         inc_count[k] = 0;
     }
@@ -168,10 +169,22 @@ struct ClauseBank {
     }
 
     static inline void csa256(__m256i& sum, __m256i& carry, __m256i a, __m256i b, __m256i c) {
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+        sum   = _mm256_ternarylogic_epi64(a, b, c, 0x96);
+        carry = _mm256_ternarylogic_epi64(a, b, c, 0xE8);
+#else
         __m256i t = _mm256_xor_si256(a, b);
         sum = _mm256_xor_si256(t, c);
         carry = _mm256_or_si256(_mm256_and_si256(a, b), _mm256_and_si256(t, c));
+#endif
     }
+
+#if defined(__AVX512F__)
+    static inline void csa512(__m512i& sum, __m512i& carry, __m512i a, __m512i b, __m512i c) {
+        sum   = _mm512_ternarylogic_epi64(a, b, c, 0x96);
+        carry = _mm512_ternarylogic_epi64(a, b, c, 0xE8);
+    }
+#endif
 
     static inline int accum_quads_from_gmasks(const __m256i& g1, const __m256i& g2,
                                               const __m256i& g3, const __m256i& g4,
@@ -221,6 +234,58 @@ struct ClauseBank {
         return total_fires;
     }
 
+    inline int finalize_csa256_clause(int inc, bool need_8bit,
+                                      __m256i b0, __m256i b1, __m256i b2, __m256i b3,
+                                      __m256i b4, __m256i b5, __m256i b6, __m256i b7,
+                                      const uint64_t valid_masks64[4],
+                                      const uint64_t quad_mask64[12][4],
+                                      int grade_cap, int quad_cap, int global_cap,
+                                      uint8_t quad_out[12],
+                                      uint32_t* fire_masks32_out,
+                                      int* first_fire_g) const {
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i ones = _mm256_cmpeq_epi32(zero, zero);
+        const int th = kleene_threshold(inc);
+        const int Kadd = (need_8bit ? 256 : 128) - (th + 2 * inc);
+        __m256i cy = zero;
+        auto add_const_bit = [&](__m256i& b, int kbit) {
+            if (kbit) {
+                __m256i ncy = _mm256_or_si256(b, cy);
+                b = _mm256_xor_si256(_mm256_xor_si256(b, ones), cy);
+                cy = ncy;
+            } else {
+                __m256i ncy = _mm256_and_si256(b, cy);
+                b = _mm256_xor_si256(b, cy);
+                cy = ncy;
+            }
+        };
+        add_const_bit(b0, (Kadd >> 0) & 1);
+        add_const_bit(b1, (Kadd >> 1) & 1);
+        add_const_bit(b2, (Kadd >> 2) & 1);
+        add_const_bit(b3, (Kadd >> 3) & 1);
+        add_const_bit(b4, (Kadd >> 4) & 1);
+        add_const_bit(b5, (Kadd >> 5) & 1);
+        add_const_bit(b6, (Kadd >> 6) & 1);
+        if (need_8bit) add_const_bit(b7, (Kadd >> 7) & 1);
+
+        const __m256i v_valid = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(valid_masks64));
+        const __m256i v_fire = _mm256_and_si256(cy, v_valid);
+        if (_mm256_testz_si256(v_fire, v_fire)) {
+            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
+            if (first_fire_g) *first_fire_g = -1;
+            return 0;
+        }
+
+        __m256i hi2 = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(b7, b6), _mm256_or_si256(b5, b4)),
+                                      _mm256_or_si256(b3, b2));
+        __m256i g1 = v_fire;
+        __m256i g2 = (grade_cap >= 2) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_or_si256(b1, b0))) : zero;
+        __m256i g3 = (grade_cap >= 3) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, b1)) : zero;
+        __m256i g4 = (grade_cap >= 4) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_and_si256(b1, b0))) : zero;
+        return accum_quads_from_gmasks(g1, g2, g3, g4, quad_mask64, quad_cap, global_cap,
+                                       quad_out, fire_masks32_out, first_fire_g);
+    }
+
     inline int eval_clause_csa_exact(int k,
                                      const uint64_t* bit_pair,
                                      const uint64_t valid_masks64[4],
@@ -248,7 +313,6 @@ struct ClauseBank {
         }
 
         const __m256i zero = _mm256_setzero_si256();
-        const __m256i ones = _mm256_cmpeq_epi32(zero, zero);
         __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, b4 = zero, b5 = zero, b6 = zero, b7 = zero;
         const bool need_8bit = (inc > 42);
 
@@ -328,47 +392,161 @@ struct ClauseBank {
                 b7 = _mm256_xor_si256(b7, k6);
             }
         }
+        return finalize_csa256_clause(inc, need_8bit, b0, b1, b2, b3, b4, b5, b6, b7,
+                                      valid_masks64, quad_mask64, grade_cap, quad_cap, global_cap,
+                                      quad_out, fire_masks32_out, first_fire_g);
+    }
 
-        const int th = kleene_threshold(inc);
-        const int Kadd = (need_8bit ? 256 : 128) - (th + 2 * inc);
-        __m256i cy = zero;
-        auto add_const_bit = [&](__m256i& b, int kbit) {
-            if (kbit) {
-                __m256i ncy = _mm256_or_si256(b, cy);
-                b = _mm256_xor_si256(_mm256_xor_si256(b, ones), cy);
-                cy = ncy;
-            } else {
-                __m256i ncy = _mm256_and_si256(b, cy);
-                b = _mm256_xor_si256(b, cy);
-                cy = ncy;
-            }
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    inline void eval_clause_csa_pair_avx512(int k0, int k1,
+                                            const uint64_t* bit_pair,
+                                            const uint64_t valid_masks64[4],
+                                            const uint64_t quad_mask64[12][4],
+                                            int grade_cap, int quad_cap, int global_cap,
+                                            uint8_t quad_out0[12], uint8_t quad_out1[12],
+                                            uint32_t* fmasks0, uint32_t* fmasks1,
+                                            int* fg0, int* fg1,
+                                            int& cnt0_out, int& cnt1_out) const {
+        const uint16_t* lits0 = clause_lits_ptr(k0);
+        const uint16_t* lits1 = clause_lits_ptr(k1);
+        const int inc0 = static_cast<int>(inc_count[k0]);
+        const int inc1 = static_cast<int>(inc_count[k1]);
+        const int min_inc = (inc0 < inc1) ? inc0 : inc1;
+        const bool need_8_0 = (inc0 > 42);
+        const bool need_8_1 = (inc1 > 42);
+        const bool need_8_min = (min_inc > 42);
+
+        const __m512i z5 = _mm512_setzero_si512();
+        __m512i B0 = z5, B1 = z5, B2 = z5, B3 = z5, B4 = z5, B5 = z5, B6 = z5, B7 = z5;
+
+        auto pack2 = [](const __m256i* pa, const __m256i* pb) -> __m512i {
+            return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256(pa)), _mm256_loadu_si256(pb), 1);
         };
-        add_const_bit(b0, (Kadd >> 0) & 1);
-        add_const_bit(b1, (Kadd >> 1) & 1);
-        add_const_bit(b2, (Kadd >> 2) & 1);
-        add_const_bit(b3, (Kadd >> 3) & 1);
-        add_const_bit(b4, (Kadd >> 4) & 1);
-        add_const_bit(b5, (Kadd >> 5) & 1);
-        add_const_bit(b6, (Kadd >> 6) & 1);
-        if (need_8bit) add_const_bit(b7, (Kadd >> 7) & 1);
 
-        const __m256i v_valid = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(valid_masks64));
-        const __m256i v_fire = _mm256_and_si256(cy, v_valid);
-        if (_mm256_testz_si256(v_fire, v_fire)) {
-            for (int q = 0; q < 12; ++q) quad_out[q] = 0;
-            if (first_fire_g) *first_fire_g = -1;
-            return 0;
+        int i = 0;
+        if (!need_8_min) {
+            for (; i + 4 <= min_inc; i += 4) {
+                const __m256i* p0a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i]) * 8);
+                const __m256i* p1a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i + 1]) * 8);
+                const __m256i* p2a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i + 2]) * 8);
+                const __m256i* p3a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i + 3]) * 8);
+                const __m256i* p0b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i]) * 8);
+                const __m256i* p1b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i + 1]) * 8);
+                const __m256i* p2b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i + 2]) * 8);
+                const __m256i* p3b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i + 3]) * 8);
+
+                __m512i c1a, c1b, c2a, c2b, c2c;
+                csa512(B0, c1a, B0, pack2(p0a, p0b), pack2(p1a, p1b));
+                csa512(B1, c2a, B1, pack2(p0a + 1, p0b + 1), pack2(p1a + 1, p1b + 1));
+                csa512(B0, c1b, B0, pack2(p2a, p2b), pack2(p3a, p3b));
+                csa512(B1, c2b, B1, pack2(p2a + 1, p2b + 1), pack2(p3a + 1, p3b + 1));
+                csa512(B1, c2c, B1, c1a, c1b);
+
+                __m512i c3a, c3b, c4;
+                csa512(B2, c3a, B2, c2a, c2b);
+                c3b = _mm512_and_si512(B2, c2c);
+                B2  = _mm512_xor_si512(B2, c2c);
+
+                csa512(B3, c4, B3, c3a, c3b);
+                __m512i k4 = _mm512_and_si512(B4, c4); B4 = _mm512_xor_si512(B4, c4);
+                __m512i k5 = _mm512_and_si512(B5, k4); B5 = _mm512_xor_si512(B5, k4);
+                B6 = _mm512_xor_si512(B6, k5);
+            }
+            for (; i < min_inc; ++i) {
+                const __m256i* p0a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i]) * 8);
+                const __m256i* p0b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i]) * 8);
+                __m512i m = pack2(p0a, p0b);
+                __m512i n = pack2(p0a + 1, p0b + 1);
+                __m512i c1 = _mm512_and_si512(B0, m); B0 = _mm512_xor_si512(B0, m);
+                __m512i c2; csa512(B1, c2, B1, n, c1);
+                __m512i k2 = _mm512_and_si512(B2, c2); B2 = _mm512_xor_si512(B2, c2);
+                __m512i k3 = _mm512_and_si512(B3, k2); B3 = _mm512_xor_si512(B3, k2);
+                __m512i k4 = _mm512_and_si512(B4, k3); B4 = _mm512_xor_si512(B4, k3);
+                __m512i k5 = _mm512_and_si512(B5, k4); B5 = _mm512_xor_si512(B5, k4);
+                B6 = _mm512_xor_si512(B6, k5);
+            }
+        } else {
+            for (; i + 4 <= min_inc; i += 4) {
+                const __m256i* p0a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i]) * 8);
+                const __m256i* p1a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i + 1]) * 8);
+                const __m256i* p2a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i + 2]) * 8);
+                const __m256i* p3a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i + 3]) * 8);
+                const __m256i* p0b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i]) * 8);
+                const __m256i* p1b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i + 1]) * 8);
+                const __m256i* p2b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i + 2]) * 8);
+                const __m256i* p3b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i + 3]) * 8);
+
+                __m512i c1a, c1b, c2a, c2b, c2c;
+                csa512(B0, c1a, B0, pack2(p0a, p0b), pack2(p1a, p1b));
+                csa512(B1, c2a, B1, pack2(p0a + 1, p0b + 1), pack2(p1a + 1, p1b + 1));
+                csa512(B0, c1b, B0, pack2(p2a, p2b), pack2(p3a, p3b));
+                csa512(B1, c2b, B1, pack2(p2a + 1, p2b + 1), pack2(p3a + 1, p3b + 1));
+                csa512(B1, c2c, B1, c1a, c1b);
+
+                __m512i c3a, c3b, c4;
+                csa512(B2, c3a, B2, c2a, c2b);
+                c3b = _mm512_and_si512(B2, c2c);
+                B2  = _mm512_xor_si512(B2, c2c);
+
+                csa512(B3, c4, B3, c3a, c3b);
+                __m512i k4 = _mm512_and_si512(B4, c4); B4 = _mm512_xor_si512(B4, c4);
+                __m512i k5 = _mm512_and_si512(B5, k4); B5 = _mm512_xor_si512(B5, k4);
+                __m512i k6 = _mm512_and_si512(B6, k5); B6 = _mm512_xor_si512(B6, k5);
+                B7 = _mm512_xor_si512(B7, k6);
+            }
+            for (; i < min_inc; ++i) {
+                const __m256i* p0a = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits0[i]) * 8);
+                const __m256i* p0b = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits1[i]) * 8);
+                __m512i m = pack2(p0a, p0b);
+                __m512i n = pack2(p0a + 1, p0b + 1);
+                __m512i c1 = _mm512_and_si512(B0, m); B0 = _mm512_xor_si512(B0, m);
+                __m512i c2; csa512(B1, c2, B1, n, c1);
+                __m512i k2 = _mm512_and_si512(B2, c2); B2 = _mm512_xor_si512(B2, c2);
+                __m512i k3 = _mm512_and_si512(B3, k2); B3 = _mm512_xor_si512(B3, k2);
+                __m512i k4 = _mm512_and_si512(B4, k3); B4 = _mm512_xor_si512(B4, k3);
+                __m512i k5 = _mm512_and_si512(B5, k4); B5 = _mm512_xor_si512(B5, k4);
+                __m512i k6 = _mm512_and_si512(B6, k5); B6 = _mm512_xor_si512(B6, k5);
+                B7 = _mm512_xor_si512(B7, k6);
+            }
         }
 
-        __m256i hi2 = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(b7, b6), _mm256_or_si256(b5, b4)),
-                                      _mm256_or_si256(b3, b2));
-        __m256i g1 = v_fire;
-        __m256i g2 = (grade_cap >= 2) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_or_si256(b1, b0))) : zero;
-        __m256i g3 = (grade_cap >= 3) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, b1)) : zero;
-        __m256i g4 = (grade_cap >= 4) ? _mm256_and_si256(v_fire, _mm256_or_si256(hi2, _mm256_and_si256(b1, b0))) : zero;
-        return accum_quads_from_gmasks(g1, g2, g3, g4, quad_mask64, quad_cap, global_cap,
-                                       quad_out, fire_masks32_out, first_fire_g);
+        auto finish_tail = [&](const uint16_t* lits, int start_i, int end_i, bool need_8,
+                               __m256i& b0, __m256i& b1, __m256i& b2, __m256i& b3,
+                               __m256i& b4, __m256i& b5, __m256i& b6, __m256i& b7) {
+            for (int j = start_i; j < end_i; ++j) {
+                const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[j]) * 8);
+                __m256i m = _mm256_loadu_si256(p0);
+                __m256i n = _mm256_loadu_si256(p0 + 1);
+                __m256i c1 = _mm256_and_si256(b0, m); b0 = _mm256_xor_si256(b0, m);
+                __m256i c2; csa256(b1, c2, b1, n, c1);
+                __m256i k2 = _mm256_and_si256(b2, c2); b2 = _mm256_xor_si256(b2, c2);
+                __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
+                __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
+                __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+                if (!need_8) { b6 = _mm256_xor_si256(b6, k5); }
+                else { __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5); b7 = _mm256_xor_si256(b7, k6); }
+            }
+        };
+
+        __m256i a0 = _mm512_castsi512_si256(B0), a1 = _mm512_castsi512_si256(B1);
+        __m256i a2 = _mm512_castsi512_si256(B2), a3 = _mm512_castsi512_si256(B3);
+        __m256i a4 = _mm512_castsi512_si256(B4), a5 = _mm512_castsi512_si256(B5);
+        __m256i a6 = _mm512_castsi512_si256(B6), a7 = _mm512_castsi512_si256(B7);
+        if (inc0 > min_inc) finish_tail(lits0, min_inc, inc0, need_8_0, a0, a1, a2, a3, a4, a5, a6, a7);
+        cnt0_out = finalize_csa256_clause(inc0, need_8_0, a0, a1, a2, a3, a4, a5, a6, a7,
+                                          valid_masks64, quad_mask64, grade_cap, quad_cap, global_cap,
+                                          quad_out0, fmasks0, fg0);
+
+        __m256i h0 = _mm512_extracti64x4_epi64(B0, 1), h1 = _mm512_extracti64x4_epi64(B1, 1);
+        __m256i h2 = _mm512_extracti64x4_epi64(B2, 1), h3 = _mm512_extracti64x4_epi64(B3, 1);
+        __m256i h4 = _mm512_extracti64x4_epi64(B4, 1), h5 = _mm512_extracti64x4_epi64(B5, 1);
+        __m256i h6 = _mm512_extracti64x4_epi64(B6, 1), h7 = _mm512_extracti64x4_epi64(B7, 1);
+        if (inc1 > min_inc) finish_tail(lits1, min_inc, inc1, need_8_1, h0, h1, h2, h3, h4, h5, h6, h7);
+        cnt1_out = finalize_csa256_clause(inc1, need_8_1, h0, h1, h2, h3, h4, h5, h6, h7,
+                                          valid_masks64, quad_mask64, grade_cap, quad_cap, global_cap,
+                                          quad_out1, fmasks1, fg1);
     }
+#endif
 
     inline void eval_clause_csa_trit_masks_custom(int k,
                                                   const uint64_t* bit_pair,
@@ -387,7 +565,28 @@ struct ClauseBank {
         const __m256i ones = _mm256_cmpeq_epi32(zero, zero);
         __m256i b0 = zero, b1 = zero, b2 = zero, b3 = zero, b4 = zero, b5 = zero, b6 = zero, b7 = zero;
         const bool need_8bit = (inc > 42);
-        for (int i = 0; i < inc; ++i) {
+        int i = 0;
+        for (; i + 4 <= inc; i += 4) {
+            const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
+            const __m256i* p1 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 1]) * 8);
+            const __m256i* p2 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 2]) * 8);
+            const __m256i* p3 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i + 3]) * 8);
+            __m256i c1a, c1b, c2a, c2b, c2c;
+            csa256(b0, c1a, b0, _mm256_loadu_si256(p0), _mm256_loadu_si256(p1));
+            csa256(b1, c2a, b1, _mm256_loadu_si256(p0 + 1), _mm256_loadu_si256(p1 + 1));
+            csa256(b0, c1b, b0, _mm256_loadu_si256(p2), _mm256_loadu_si256(p3));
+            csa256(b1, c2b, b1, _mm256_loadu_si256(p2 + 1), _mm256_loadu_si256(p3 + 1));
+            csa256(b1, c2c, b1, c1a, c1b);
+            __m256i c3a, c3b, c4;
+            csa256(b2, c3a, b2, c2a, c2b);
+            c3b = _mm256_and_si256(b2, c2c); b2 = _mm256_xor_si256(b2, c2c);
+            csa256(b3, c4, b3, c3a, c3b);
+            __m256i k4 = _mm256_and_si256(b4, c4); b4 = _mm256_xor_si256(b4, c4);
+            __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
+            if (!need_8bit) { b6 = _mm256_xor_si256(b6, k5); }
+            else { __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5); b7 = _mm256_xor_si256(b7, k6); }
+        }
+        for (; i < inc; ++i) {
             const __m256i* p0 = reinterpret_cast<const __m256i*>(bit_pair + static_cast<size_t>(lits[i]) * 8);
             __m256i m = _mm256_loadu_si256(p0);
             __m256i n = _mm256_loadu_si256(p0 + 1);
@@ -397,12 +596,8 @@ struct ClauseBank {
             __m256i k3 = _mm256_and_si256(b3, k2); b3 = _mm256_xor_si256(b3, k2);
             __m256i k4 = _mm256_and_si256(b4, k3); b4 = _mm256_xor_si256(b4, k3);
             __m256i k5 = _mm256_and_si256(b5, k4); b5 = _mm256_xor_si256(b5, k4);
-            if (!need_8bit) {
-                b6 = _mm256_xor_si256(b6, k5);
-            } else {
-                __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5);
-                b7 = _mm256_xor_si256(b7, k6);
-            }
+            if (!need_8bit) { b6 = _mm256_xor_si256(b6, k5); }
+            else { __m256i k6 = _mm256_and_si256(b6, k5); b6 = _mm256_xor_si256(b6, k5); b7 = _mm256_xor_si256(b7, k6); }
         }
         auto cmp_ge = [&](int thresh_s) -> __m256i {
             if (thresh_s <= 0) return ones;
@@ -819,7 +1014,11 @@ struct ClauseBank {
                  j < len;
                  j += 1 + static_cast<int>(rng.next_u32() & skip_mask)) {
                 int8_t s = st[j];
-                if (s != 0) set_state_local(k, j, static_cast<int8_t>(s > 0 ? s - 1 : s + 1));
+                if (s != 0) {
+                    int8_t ns = static_cast<int8_t>(s > 0 ? s - 1 : s + 1);
+                    if (s == INC_THRESH || s == -INC_THRESH) set_state_local(k, j, ns);
+                    else st[j] = ns;
+                }
             }
             return;
         }
@@ -931,7 +1130,9 @@ struct ClauseBank {
             int8_t zv = get_z(off + j);
             if (zv == 0) continue;
             if ((s > 0 && zv < 0) || (s < 0 && zv > 0)) {
-                set_state_local(k, j, static_cast<int8_t>(s > 0 ? s - 1 : s + 1));
+                int8_t ns = static_cast<int8_t>(s > 0 ? s - 1 : s + 1);
+                if (s == INC_THRESH || s == -INC_THRESH) set_state_local(k, j, ns);
+                else st[j] = ns;
             }
         }
     }
@@ -1033,11 +1234,11 @@ struct ClauseBank {
 
     void load_bin(std::istream& is) {
         is.read(reinterpret_cast<char*>(states.data()), states.size() * sizeof(int8_t));
-        lit_pos.assign(states.size(), -1);
+        lit_pos.assign(states.size(), LIT_NONE);
         inc_count.assign(K, 0);
         for (int k = 0; k < K; ++k) {
             const int8_t* st = states.data() + state_base[k];
-            int16_t* lp = lit_pos.data() + state_base[k];
+            uint8_t* lp = lit_pos.data() + state_base[k];
             uint16_t* lits = clause_lits_ptr(k);
             int len = sub_len[k];
             int off = sub_off[k];
@@ -1045,7 +1246,7 @@ struct ClauseBank {
                 uint8_t arm = state_to_arm(st[j]);
                 if (arm == ARM_IGN) continue;
                 if (static_cast<int>(inc_count[k]) >= lit_cap) break;
-                lp[j] = static_cast<int16_t>(inc_count[k]);
+                lp[j] = static_cast<uint8_t>(inc_count[k]);
                 uint16_t code = static_cast<uint16_t>((static_cast<uint32_t>(off + j) << 1) | (arm == ARM_NEG ? 1U : 0U));
                 lits[inc_count[k]++] = code;
             }

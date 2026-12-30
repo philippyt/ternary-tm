@@ -96,6 +96,9 @@ inline void pool_2x2_nonsat(const TernaryMap& in, TernaryMap& out) {
     const int oW = std::max(1, in.W / 2);
     const int C = in.C;
     out.resize(oH, oW, C);
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_one  = _mm256_set1_epi8(1);
+    const __m256i v_two  = _mm256_set1_epi8(2);
     for (int y = 0; y < oH; ++y) {
         int y0 = y * 2;
         int y1 = std::min(in.H - 1, y0 + 1);
@@ -107,7 +110,28 @@ inline void pool_2x2_nonsat(const TernaryMap& in, TernaryMap& out) {
             const int8_t* p10 = in.pixel_ptr(y1, x0);
             const int8_t* p11 = in.pixel_ptr(y1, x1);
             int8_t* dst = out.pixel_ptr(y, x);
-            for (int c = 0; c < C; ++c) {
+            int c = 0;
+            for (; c + 32 <= C; c += 32) {
+                __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p00 + c));
+                __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p01 + c));
+                __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p10 + c));
+                __m256i e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p11 + c));
+                __m256i cp = _mm256_add_epi8(
+                    _mm256_add_epi8(_mm256_and_si256(_mm256_cmpgt_epi8(a, v_zero), v_one),
+                                    _mm256_and_si256(_mm256_cmpgt_epi8(b, v_zero), v_one)),
+                    _mm256_add_epi8(_mm256_and_si256(_mm256_cmpgt_epi8(d, v_zero), v_one),
+                                    _mm256_and_si256(_mm256_cmpgt_epi8(e, v_zero), v_one)));
+                __m256i cu = _mm256_add_epi8(
+                    _mm256_add_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(a, v_zero), v_one),
+                                    _mm256_and_si256(_mm256_cmpeq_epi8(b, v_zero), v_one)),
+                    _mm256_add_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(d, v_zero), v_one),
+                                    _mm256_and_si256(_mm256_cmpeq_epi8(e, v_zero), v_one)));
+                __m256i is_pos = _mm256_and_si256(_mm256_cmpgt_epi8(cp, v_one), v_one);
+                __m256i is_neg = _mm256_and_si256(
+                    _mm256_and_si256(_mm256_cmpeq_epi8(cp, v_zero), _mm256_cmpgt_epi8(v_two, cu)), v_one);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), _mm256_sub_epi8(is_pos, is_neg));
+            }
+            for (; c < C; ++c) {
                 int8_t v[4] = {p00[c], p01[c], p10[c], p11[c]};
                 int cp = 0, cu = 0;
                 for (int i = 0; i < 4; ++i) {
