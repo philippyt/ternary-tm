@@ -54,7 +54,7 @@ python unified_tm/scripts/prepare_all_data.py --dataset amazon_sales
 .\unified_tm\build\ttm.exe --task vision `
   --train unified_tm/data/mnist/train.utmi `
   --test unified_tm/data/mnist/test.utmi `
-  --val-split 5000 --clauses 27000 --T 4000 --epochs 16 --refine-epochs 6 --tta 9
+  --val-split 5000 --clauses 28000 --T 4000 --epochs 16 --refine-epochs 6 --tta 9
 ```
 
 Sparse text / tabular model (IMDb / Amazon Sales):
@@ -63,7 +63,7 @@ Sparse text / tabular model (IMDb / Amazon Sales):
 .\unified_tm\build\ttm.exe --task text `
   --train unified_tm/data/imdb/train.utms `
   --test unified_tm/data/imdb/test.utms `
-  --val-split 2500 --clauses 400 --T 200 --epochs 15 --refine-epochs 5
+  --val-split 2500 --clauses 1000 --T 200 --epochs 15 --refine-epochs 5
 ```
 
 ## Results
@@ -72,8 +72,12 @@ Sparse text / tabular model (IMDb / Amazon Sales):
 |---|---|---:|---:|---:|---:|
 | CIFAR-10 | `StackedVisionTM` | 98k | 19.52 MB | 83.15% | 84.25% (14x) |
 | CIFAR-10 | `VisionTM` | 56k | 10.75 MB | 81.04% | 82.14% (14x) |
-| MNIST | `VisionTM` | 27k | 4.80 MB | 99.30% | 99.36% (9x) |
-| K-MNIST | `VisionTM` | 27k | 4.80 MB | 96.29% | 96.43% (9x) |
+| MNIST | `VisionTM` | 28k | 4.80 MB | 99.30% | 99.36% (9x) |
+| K-MNIST | `VisionTM` | 28k | 4.80 MB | 96.29% | 96.43% (9x) |
 | Fashion-MNIST | `VisionTM` | 56k | 10.93 MB | 91.96% | 92.64% (9x) |
-| IMDb | `SparseTM` | 400 | 0.20 MB | 89.28% | - |
+| IMDb | `SparseTM` | 1,000 | 0.20 MB | 89.28% | - |
 | Amazon Sales (20% noise) | `SparseTM` | 400 | 0.07 MB | 98.32% | - |
+
+## License
+
+MIT

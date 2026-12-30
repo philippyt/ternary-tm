@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -374,6 +376,49 @@ struct PartExtractor {
     size_t compact_bytes() const {
         return parts.size() * 6 + (use_cls_map ? (parts.size() * num_classes * 2 + num_classes * 16) : 0);
     }
+
+    void save_bin(std::ostream& os) const {
+        int hdr[4] = {num_classes, C_out, use_cls_map ? 1 : 0, static_cast<int>(parts.size())};
+        os.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        for (const auto& sp : parts) {
+            int ph[7] = {sp.branch_idx, sp.head_idx, sp.clause_idx, sp.cy_off, sp.cx_off, sp.thr_hi_s, sp.thr_lo_s};
+            os.write(reinterpret_cast<const char*>(ph), sizeof(ph));
+            os.write(reinterpret_cast<const char*>(sp.cls_w.data()), static_cast<size_t>(num_classes) * sizeof(int16_t));
+        }
+        if (use_cls_map) {
+            os.write(reinterpret_cast<const char*>(cls_lo1.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+            os.write(reinterpret_cast<const char*>(cls_hi1.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+            os.write(reinterpret_cast<const char*>(cls_lo2.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+            os.write(reinterpret_cast<const char*>(cls_hi2.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+        }
+    }
+
+    void load_bin(std::istream& is) {
+        int hdr[4] = {};
+        is.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        num_classes = hdr[0]; C_out = hdr[1]; use_cls_map = (hdr[2] != 0);
+        const int M = hdr[3];
+        parts.resize(M);
+        for (int m = 0; m < M; ++m) {
+            int ph[7] = {};
+            is.read(reinterpret_cast<char*>(ph), sizeof(ph));
+            parts[m].branch_idx = ph[0]; parts[m].head_idx = ph[1]; parts[m].clause_idx = ph[2];
+            parts[m].cy_off = ph[3]; parts[m].cx_off = ph[4];
+            parts[m].thr_hi_s = ph[5]; parts[m].thr_lo_s = ph[6];
+            parts[m].cls_w.resize(num_classes);
+            is.read(reinterpret_cast<char*>(parts[m].cls_w.data()), static_cast<size_t>(num_classes) * sizeof(int16_t));
+        }
+        if (use_cls_map) {
+            cls_lo1.resize(num_classes); cls_hi1.resize(num_classes);
+            cls_lo2.resize(num_classes); cls_hi2.resize(num_classes);
+            is.read(reinterpret_cast<char*>(cls_lo1.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+            is.read(reinterpret_cast<char*>(cls_hi1.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+            is.read(reinterpret_cast<char*>(cls_lo2.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+            is.read(reinterpret_cast<char*>(cls_hi2.data()), static_cast<size_t>(num_classes) * sizeof(int32_t));
+        } else {
+            cls_lo1.clear(); cls_hi1.clear(); cls_lo2.clear(); cls_hi2.clear();
+        }
+    }
 };
 
 struct StackedVisionTM {
@@ -485,6 +530,10 @@ struct StackedVisionTM {
                       }, 12);
         }
 
+        init_stage2_heads(rng);
+    }
+
+    void init_stage2_heads(FastRNG& rng) {
         const int h1 = 16, w1 = 16, h2 = 8, w2 = 8, h4 = 4, w4 = 4;
         pyr_use_m4 = ((h2 * w2 + 21) * C_stage2 >= 32000);
         has_mid   = (cfg.k_mid > 0);
@@ -892,6 +941,80 @@ struct StackedVisionTM {
         if (has_wide)  s2_wide.decay_weights(div);
         if (has_wide2) s2_wide2.decay_weights(div);
         if (has_pyr)   s2_pyr.decay_weights(div);
+    }
+
+    void save_checkpoint(const std::string& path) const {
+        std::ofstream os(path, std::ios::binary);
+        if (!os) throw std::runtime_error("Cannot open checkpoint for writing: " + path);
+        const char magic[4] = {'S', 'T', 'T', 'M'};
+        const int32_t ver = 1;
+        os.write(magic, 4);
+        os.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+        os.write(reinterpret_cast<const char*>(&stage1.cfg), sizeof(VisionConfig));
+        os.write(reinterpret_cast<const char*>(&cfg), sizeof(StackedVisionConfig));
+        int meta[3] = {has_patch_enc ? 1 : 0, C_stage2, has_train_centring ? 1 : 0};
+        os.write(reinterpret_cast<const char*>(meta), sizeof(meta));
+        stage1.save_bin(os);
+        extractor.save_bin(os);
+        if (has_patch_enc) patch_enc.save_bin(os);
+        if (has_mid)   s2_mid.save_bin(os);
+        if (has_d2)    s2_d2.save_bin(os);
+        if (has_k5)    s2_k5.save_bin(os);
+        if (has_wide)  s2_wide.save_bin(os);
+        if (has_wide2) s2_wide2.save_bin(os);
+        if (has_pyr)   s2_pyr.save_bin(os);
+        os.write(reinterpret_cast<const char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
+        os.write(reinterpret_cast<const char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
+        int jtag = (joint_swa_equal_mode && joint_swa_count > 0) ? -joint_swa_count : joint_swa_count;
+        os.write(reinterpret_cast<const char*>(&jtag), sizeof(int));
+        os.write(reinterpret_cast<const char*>(train_mean_offset.data()), train_mean_offset.size() * sizeof(int32_t));
+        if (!os) throw std::runtime_error("Failed writing checkpoint: " + path);
+    }
+
+    void load_checkpoint(const std::string& path) {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) throw std::runtime_error("Cannot open checkpoint for reading: " + path);
+        char magic[4] = {};
+        int32_t ver = 0;
+        is.read(magic, 4);
+        is.read(reinterpret_cast<char*>(&ver), sizeof(ver));
+        if (std::memcmp(magic, "STTM", 4) != 0 || ver != 1)
+            throw std::runtime_error("Invalid StackedVisionTM checkpoint: " + path);
+        VisionConfig vcfg;
+        is.read(reinterpret_cast<char*>(&vcfg), sizeof(VisionConfig));
+        is.read(reinterpret_cast<char*>(&cfg), sizeof(StackedVisionConfig));
+        int meta[3] = {};
+        is.read(reinterpret_cast<char*>(meta), sizeof(meta));
+        has_patch_enc = (meta[0] != 0);
+        C_stage2 = meta[1];
+        const bool had_cen = (meta[2] != 0);
+
+        stage1.init(vcfg);
+        stage1.load_bin(is);
+        stage1.prepare_swa_weights();
+        extractor.load_bin(is);
+        if (has_patch_enc) patch_enc.load_bin(is);
+
+        FastRNG rng(cfg.seed + 7777ULL);
+        init_stage2_heads(rng);
+        if (has_mid)   s2_mid.load_bin(is);
+        if (has_d2)    s2_d2.load_bin(is);
+        if (has_k5)    s2_k5.load_bin(is);
+        if (has_wide)  s2_wide.load_bin(is);
+        if (has_wide2) s2_wide2.load_bin(is);
+        if (has_pyr)   s2_pyr.load_bin(is);
+
+        is.read(reinterpret_cast<char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
+        is.read(reinterpret_cast<char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
+        int jtag = 0;
+        is.read(reinterpret_cast<char*>(&jtag), sizeof(int));
+        joint_swa_equal_mode = (jtag < 0);
+        joint_swa_count = joint_swa_equal_mode ? -jtag : jtag;
+        train_mean_offset.resize(cfg.num_classes);
+        is.read(reinterpret_cast<char*>(train_mean_offset.data()), train_mean_offset.size() * sizeof(int32_t));
+        has_train_centring = had_cen;
+        if (!is) throw std::runtime_error("Truncated StackedVisionTM checkpoint: " + path);
+        prepare_stage2_swa();
     }
 };
 

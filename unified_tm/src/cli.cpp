@@ -394,49 +394,214 @@ static int run_stacked_vision(const Args& a) {
 
     VisionConfig vcfg = make_vision_config(tr_ds, a, 56000, 10400);
     StackedVisionTM model;
-    model.stage1.init(vcfg);
+    std::vector<StackedVisionTM::Workspace> ev2_ws(a.threads);
+    double s1_ev_1x = -1.0, s1_ev_tta = -1.0;
 
-    const int ep1_cl = (a.epochs >= 0) ? a.epochs : 24;
-    const int ep1_rf = (a.refine_epochs >= 0) ? a.refine_epochs : 10;
-    const int tot_ep1 = ep1_cl + ep1_rf;
-    const int batch_sz = (a.batch > 0) ? a.batch : std::max(16, a.threads * 4);
-    std::vector<int> order = train_indices;
-    FastRNG rng(a.seed + 1337ULL);
-    auto t0 = std::chrono::steady_clock::now();
-
-    if (!a.load_stage1.empty()) {
-        model.stage1.load_checkpoint(a.load_stage1);
-        std::cout << "[Stage 1] loaded " << a.load_stage1
-                  << " | clauses=" << model.stage1.total_clauses()
+    if (!a.load_path.empty()) {
+        model.load_checkpoint(a.load_path);
+        std::cout << "[StackedVision] loaded " << a.load_path
+                  << " | clauses=" << model.total_clauses()
                   << " | size=" << std::fixed << std::setprecision(2)
-                  << (model.stage1.compact_inference_bytes() / 1048576.0) << " MB\n" << std::flush;
+                  << (model.total_compact_bytes() / 1048576.0) << " MB\n" << std::flush;
     } else {
-        const int T_rf1 = vcfg.T_margin * 5;
-        const int comb_T1 = vcfg.T_margin * std::max(1, a.comb_mult);
-        std::cout << "[Stage 1] " << vcfg.H << "x" << vcfg.W << "x" << vcfg.C
-                  << " classes=" << vcfg.num_classes << " | train=" << n_train << " val=" << val_pool.size()
-                  << " | clauses=" << model.stage1.total_clauses() << " T=" << vcfg.T_margin
-                  << " | epochs=" << ep1_cl << "+" << ep1_rf << "\n" << std::flush;
+        model.stage1.init(vcfg);
 
-        std::vector<VisionTM::Workspace> tr1_ws(batch_sz), ev1_ws(a.threads);
+        const int ep1_cl = (a.epochs >= 0) ? a.epochs : 24;
+        const int ep1_rf = (a.refine_epochs >= 0) ? a.refine_epochs : 10;
+        const int tot_ep1 = ep1_cl + ep1_rf;
+        const int batch_sz = (a.batch > 0) ? a.batch : std::max(16, a.threads * 4);
+        std::vector<int> order = train_indices;
+        FastRNG rng(a.seed + 1337ULL);
+        auto t0 = std::chrono::steady_clock::now();
+
+        if (!a.load_stage1.empty()) {
+            model.stage1.load_checkpoint(a.load_stage1);
+            std::cout << "[Stage 1] loaded " << a.load_stage1
+                      << " | clauses=" << model.stage1.total_clauses()
+                      << " | size=" << std::fixed << std::setprecision(2)
+                      << (model.stage1.compact_inference_bytes() / 1048576.0) << " MB\n" << std::flush;
+        } else {
+            const int T_rf1 = vcfg.T_margin * 5;
+            const int comb_T1 = vcfg.T_margin * std::max(1, a.comb_mult);
+            std::cout << "[Stage 1] " << vcfg.H << "x" << vcfg.W << "x" << vcfg.C
+                      << " classes=" << vcfg.num_classes << " | train=" << n_train << " val=" << val_pool.size()
+                      << " | clauses=" << model.stage1.total_clauses() << " T=" << vcfg.T_margin
+                      << " | epochs=" << ep1_cl << "+" << ep1_rf << "\n" << std::flush;
+
+            std::vector<VisionTM::Workspace> tr1_ws(batch_sz), ev1_ws(a.threads);
+            std::vector<Image> bimgs(batch_sz);
+            std::vector<uint64_t> aseeds(batch_sz), bseeds(batch_sz), cseeds(batch_sz);
+
+            for (int ep = 1; ep <= tot_ep1; ++ep) {
+                const bool is_rf = (ep > ep1_cl);
+                if (ep == ep1_cl + 1) {
+                    if (a.refine_drop_den > 1) model.stage1.set_drop(1U, static_cast<uint32_t>(a.refine_drop_den));
+                    else model.stage1.set_drop(0, 0);
+                    model.stage1.reset_swa(true);
+                }
+                for (int i = n_train - 1; i > 0; --i)
+                    std::swap(order[i], order[static_cast<int>(rng.bounded(static_cast<uint32_t>(i + 1)))]);
+
+                int cur_sh = is_rf ? std::max(1, a.max_shift - 1) : a.max_shift;
+                int cur_dg = is_rf ? (a.max_deg / 2) : a.max_deg;
+                int cur_cut = is_rf ? std::max(0, vcfg.cutout_size - 2) : vcfg.cutout_size;
+                int tr_ok = 0;
+                const bool need_seed = (!is_rf) || (a.refine_drop_den > 1);
+
+                for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
+                    int bN = std::min(batch_sz, n_train - b0);
+                    for (int b = 0; b < bN; ++b) {
+                        aseeds[b] = rng.next_u64() | 1ULL;
+                        bseeds[b] = need_seed ? (rng.next_u64() | 1ULL) : 0ULL;
+                        cseeds[b] = cur_cut > 0 ? (rng.next_u64() | 1ULL) : 0ULL;
+                    }
+                    #pragma omp parallel for schedule(static) reduction(+:tr_ok)
+                    for (int b = 0; b < bN; ++b) {
+                        FastRNG ar(aseeds[b]);
+                        bimgs[b] = augment_image(tr_ds.items[order[b0 + b]], ar, flip, cur_sh, cur_dg, jitter, zero_border);
+                        if (model.stage1.forward(bimgs[b], tr1_ws[b], bseeds[b], false, cur_cut, cseeds[b]) == bimgs[b].label) ++tr_ok;
+                    }
+                    if (!is_rf) {
+                        int cp = (a.comb_ep > 0 && ep >= a.comb_ep) ? a.comb_pct : 0;
+                        model.stage1.backward_batch_and_update(bimgs.data(), tr1_ws.data(), bN, rng, cp > 0 ? comb_T1 : 0, cp);
+                    } else {
+                        model.stage1.backward_batch_tm_refine(bimgs.data(), tr1_ws.data(), bN, rng, T_rf1, a.w_max_refine);
+                    }
+                    if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_rf)) model.stage1.accumulate_swa();
+                }
+                if (is_rf) model.stage1.decay_weights(64);
+                if (ep >= 2 || is_rf) model.stage1.accumulate_swa();
+
+                if (model.stage1.joint_swa_count > 0) model.stage1.prepare_swa_weights();
+                int ok = 0;
+                #pragma omp parallel for reduction(+:ok) schedule(static)
+                for (int i = 0; i < static_cast<int>(eval_pool.size()); ++i) {
+                    int tid = omp_get_thread_num();
+                    if (model.stage1.forward(eval_pool[i], ev1_ws[tid], 0ULL, model.stage1.joint_swa_count > 0, 0, 0ULL) == eval_pool[i].label) ++ok;
+                }
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::cout << "  Stage 1 | Epoch " << std::setw(2) << ep << "/" << tot_ep1
+                          << (is_rf ? " [weights]" : " [clauses]")
+                          << " | train=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
+                          << " | eval=" << (100.0 * ok / eval_pool.size()) << "%"
+                          << " | " << std::setprecision(1) << el << "s\n" << std::flush;
+            }
+            if (!a.save_stage1.empty()) {
+                model.stage1.save_checkpoint(a.save_stage1);
+                std::cout << "  Saved Stage 1 checkpoint: " << a.save_stage1 << "\n" << std::flush;
+            }
+        }
+
+        model.stage1.prepare_swa_weights();
+        std::vector<int> eval_s1_scores(eval_pool.size() * static_cast<size_t>(tr_ds.num_classes), 0);
+        {
+            std::vector<VisionTM::Workspace> ev1_ws(a.threads);
+            int ok1 = 0, okt = 0;
+            const int nc = tr_ds.num_classes;
+            #pragma omp parallel for reduction(+:ok1,okt) schedule(static)
+            for (int i = 0; i < static_cast<int>(eval_pool.size()); ++i) {
+                int tid = omp_get_thread_num();
+                if (model.stage1.forward(eval_pool[i], ev1_ws[tid], 0ULL, true, 0, 0ULL) == eval_pool[i].label) ++ok1;
+                std::copy_n(ev1_ws[tid].scores.data(), nc, eval_s1_scores.data() + static_cast<size_t>(i) * nc);
+                if (a.tta > 1 && model.stage1.forward_tta(eval_pool[i], ev1_ws[tid], true, a.tta, flip, zero_border) == eval_pool[i].label) ++okt;
+            }
+            s1_ev_1x = 100.0 * ok1 / eval_pool.size();
+            s1_ev_tta = (a.tta > 1) ? (100.0 * okt / eval_pool.size()) : s1_ev_1x;
+            std::cout << "[Stage 1 Eval] 1x=" << std::fixed << std::setprecision(2) << s1_ev_1x
+                      << "% | tta(" << a.tta << "x)=" << s1_ev_tta << "%\n" << std::flush;
+        }
+
+        StackedVisionConfig sc;
+        sc.num_classes = tr_ds.num_classes;
+        sc.m_parts = a.parts;
+        sc.use_cls_map = (a.use_cls_map != 0);
+        sc.patch_filters = a.patch_filters;
+        sc.stage1_drop_den = a.stage1_drop_den;
+        sc.T_margin = a.stage2_T;
+        sc.spec_den = static_cast<uint32_t>(std::max(2, a.S));
+        sc.max_inc = (a.max_inc > 0) ? a.max_inc : 40;
+        sc.cutout_size = a.stage2_cutout;
+        sc.seed = a.seed;
+        if (a.stage2_clauses > 0) {
+            double r = static_cast<double>(a.stage2_clauses) / 14000.0;
+            sc.k_mid   = std::max(sc.num_classes * 2, static_cast<int>(3500 * r));
+            sc.k_d2    = std::max(sc.num_classes * 2, static_cast<int>(3000 * r));
+            sc.k_k5    = std::max(sc.num_classes * 2, static_cast<int>(3000 * r));
+            sc.k_wide  = std::max(sc.num_classes * 2, static_cast<int>(2000 * r));
+            sc.k_wide2 = std::max(sc.num_classes * 2, static_cast<int>(1500 * r));
+            sc.k_pyr   = std::max(sc.num_classes * 2, static_cast<int>(1000 * r));
+        }
+
+        model.freeze_stage1_and_init_stage2(sc, tr_ds.items, train_indices, eval_pool, a.run_probe != 0);
+
+        const int T_rf2 = sc.T_margin * 5;
+        const int T_jrf = (a.joint_T > 0) ? a.joint_T : (sc.T_margin * 10);
+        const int comb_T2 = sc.T_margin * std::max(1, a.comb_mult);
+        const int tot_ep2 = a.stage2_epochs + a.stage2_refine_epochs + a.joint_refine_epochs;
+
+        std::cout << "[Stage 2] channels=" << model.C_stage2
+                  << " | clauses=" << model.stage1.total_clauses() << "+" << model.total_stage2_clauses()
+                  << "=" << model.total_clauses()
+                  << " | size=" << std::fixed << std::setprecision(2) << (model.total_compact_bytes() / 1048576.0) << " MB"
+                  << " | epochs=" << a.stage2_epochs << "+" << a.stage2_refine_epochs << "+" << a.joint_refine_epochs << "\n" << std::flush;
+
+        std::vector<StackedVisionTM::Workspace> tr2_ws(batch_sz);
+        std::vector<StackedVisionTM::ThreadScratch> tr2_tscr(a.threads);
         std::vector<Image> bimgs(batch_sz);
         std::vector<uint64_t> aseeds(batch_sz), bseeds(batch_sz), cseeds(batch_sz);
 
-        for (int ep = 1; ep <= tot_ep1; ++ep) {
-            const bool is_rf = (ep > ep1_cl);
-            if (ep == ep1_cl + 1) {
-                if (a.refine_drop_den > 1) model.stage1.set_drop(1U, static_cast<uint32_t>(a.refine_drop_den));
-                else model.stage1.set_drop(0, 0);
-                model.stage1.reset_swa(true);
+        auto eval_s2_quick = [&](const std::vector<Image>& pool, bool use_swa, bool inc_skip, double* s2_solo_out) -> double {
+            if (pool.empty()) return -1.0;
+            if (use_swa) model.prepare_stage2_swa();
+            const int np = static_cast<int>(pool.size());
+            const int nc = sc.num_classes;
+            const bool use_cached_s1 = inc_skip && sc.use_stage1_skip && (&pool == &eval_pool);
+            int ok_j = 0, ok_2 = 0;
+            #pragma omp parallel for reduction(+:ok_j,ok_2) schedule(static)
+            for (int i = 0; i < np; ++i) {
+                int tid = omp_get_thread_num();
+                int pred = model.forward(pool[i], ev2_ws[tid], 0ULL, use_swa, use_cached_s1 ? false : inc_skip);
+                if (use_cached_s1) {
+                    const int* s1r = eval_s1_scores.data() + static_cast<size_t>(i) * nc;
+                    int best_y = 0, best_s = -2000000000;
+                    for (int y = 0; y < nc; ++y) {
+                        int sj = ev2_ws[tid].joint_scores[y]
+                               + static_cast<int>((static_cast<int64_t>(s1r[y]) * sc.skip_num) / std::max(1, sc.skip_den));
+                        if (y == 0 || sj > best_s) { best_s = sj; best_y = y; }
+                    }
+                    pred = best_y;
+                }
+                if (pred == pool[i].label) ++ok_j;
+                if (s2_solo_out) {
+                    int b2 = 0;
+                    for (int y = 1; y < nc; ++y)
+                        if (ev2_ws[tid].s2_scores[y] > ev2_ws[tid].s2_scores[b2]) b2 = y;
+                    if (b2 == pool[i].label) ++ok_2;
+                }
             }
+            if (s2_solo_out) *s2_solo_out = 100.0 * ok_2 / np;
+            return 100.0 * ok_j / np;
+        };
+
+        for (int ep = 1; ep <= tot_ep2; ++ep) {
+            const bool is_cl = (ep <= a.stage2_epochs);
+            const bool is_s2_rf = (!is_cl && ep <= a.stage2_epochs + a.stage2_refine_epochs);
+            const bool is_joint = (ep > a.stage2_epochs + a.stage2_refine_epochs);
+
+            if (ep == a.stage2_epochs + 1 || ep == a.stage2_epochs + a.stage2_refine_epochs + 1) {
+                if (a.refine_drop_den > 1) model.set_stage2_drop(1U, static_cast<uint32_t>(a.refine_drop_den));
+                else model.set_stage2_drop(0, 0);
+                model.reset_stage2_swa(true);
+            }
+
             for (int i = n_train - 1; i > 0; --i)
                 std::swap(order[i], order[static_cast<int>(rng.bounded(static_cast<uint32_t>(i + 1)))]);
 
-            int cur_sh = is_rf ? std::max(1, a.max_shift - 1) : a.max_shift;
-            int cur_dg = is_rf ? (a.max_deg / 2) : a.max_deg;
-            int cur_cut = is_rf ? std::max(0, vcfg.cutout_size - 2) : vcfg.cutout_size;
+            int cur_sh = is_cl ? a.max_shift : std::max(1, a.max_shift - 1);
+            int cur_dg = is_cl ? a.max_deg : (a.max_deg / 2);
+            int cur_cut = is_cl ? sc.cutout_size : std::max(0, sc.cutout_size - 1);
             int tr_ok = 0;
-            const bool need_seed = (!is_rf) || (a.refine_drop_den > 1);
+            const bool need_seed = is_cl || (a.refine_drop_den > 1);
 
             for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
                 int bN = std::min(batch_sz, n_train - b0);
@@ -447,190 +612,35 @@ static int run_stacked_vision(const Args& a) {
                 }
                 #pragma omp parallel for schedule(static) reduction(+:tr_ok)
                 for (int b = 0; b < bN; ++b) {
+                    int tid = omp_get_thread_num();
                     FastRNG ar(aseeds[b]);
                     bimgs[b] = augment_image(tr_ds.items[order[b0 + b]], ar, flip, cur_sh, cur_dg, jitter, zero_border);
-                    if (model.stage1.forward(bimgs[b], tr1_ws[b], bseeds[b], false, cur_cut, cseeds[b]) == bimgs[b].label) ++tr_ok;
+                    int pred = model.forward(bimgs[b], tr2_ws[b], bseeds[b], false, is_joint, cur_cut, cseeds[b], false, &tr2_tscr[tid]);
+                    if (pred == bimgs[b].label) ++tr_ok;
                 }
-                if (!is_rf) {
+                if (is_cl) {
                     int cp = (a.comb_ep > 0 && ep >= a.comb_ep) ? a.comb_pct : 0;
-                    model.stage1.backward_batch_and_update(bimgs.data(), tr1_ws.data(), bN, rng, cp > 0 ? comb_T1 : 0, cp);
+                    model.backward_batch_clauses(bimgs.data(), tr2_ws.data(), bN, rng, cp > 0 ? comb_T2 : 0, cp);
+                } else if (is_s2_rf) {
+                    model.backward_batch_weights(bimgs.data(), tr2_ws.data(), bN, rng, T_rf2, a.w_max_refine, false);
                 } else {
-                    model.stage1.backward_batch_tm_refine(bimgs.data(), tr1_ws.data(), bN, rng, T_rf1, a.w_max_refine);
+                    model.backward_batch_weights(bimgs.data(), tr2_ws.data(), bN, rng, T_jrf, a.w_max_refine, true);
                 }
-                if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || is_rf)) model.stage1.accumulate_swa();
+                if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || !is_cl)) model.accumulate_stage2_swa();
             }
-            if (is_rf) model.stage1.decay_weights(64);
-            if (ep >= 2 || is_rf) model.stage1.accumulate_swa();
+            if (!is_cl) model.decay_stage2_weights(64);
+            if (ep >= 2 || !is_cl) model.accumulate_stage2_swa();
 
-            if (model.stage1.joint_swa_count > 0) model.stage1.prepare_swa_weights();
-            int ok = 0;
-            #pragma omp parallel for reduction(+:ok) schedule(static)
-            for (int i = 0; i < static_cast<int>(eval_pool.size()); ++i) {
-                int tid = omp_get_thread_num();
-                if (model.stage1.forward(eval_pool[i], ev1_ws[tid], 0ULL, model.stage1.joint_swa_count > 0, 0, 0ULL) == eval_pool[i].label) ++ok;
-            }
+            double s2_solo = 0.0;
+            double acc_j = eval_s2_quick(eval_pool, model.joint_swa_count > 0, is_joint, &s2_solo);
             double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::cout << "  Stage 1 | Epoch " << std::setw(2) << ep << "/" << tot_ep1
-                      << (is_rf ? " [weights]" : " [clauses]")
+            const char* ph = is_cl ? " [clauses]      " : (is_s2_rf ? " [weights]      " : " [joint-weights]");
+            std::cout << "  Stage 2 | Epoch " << std::setw(2) << ep << "/" << tot_ep2 << ph
                       << " | train=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
-                      << " | eval=" << (100.0 * ok / eval_pool.size()) << "%"
+                      << " | stage2=" << s2_solo << "%"
+                      << " | total=" << acc_j << "%"
                       << " | " << std::setprecision(1) << el << "s\n" << std::flush;
         }
-        if (!a.save_stage1.empty()) {
-            model.stage1.save_checkpoint(a.save_stage1);
-            std::cout << "  Saved Stage 1 checkpoint: " << a.save_stage1 << "\n" << std::flush;
-        }
-    }
-
-    model.stage1.prepare_swa_weights();
-    double s1_ev_1x = 0.0, s1_ev_tta = 0.0;
-    std::vector<int> eval_s1_scores(eval_pool.size() * static_cast<size_t>(tr_ds.num_classes), 0);
-    {
-        std::vector<VisionTM::Workspace> ev1_ws(a.threads);
-        int ok1 = 0, okt = 0;
-        const int nc = tr_ds.num_classes;
-        #pragma omp parallel for reduction(+:ok1,okt) schedule(static)
-        for (int i = 0; i < static_cast<int>(eval_pool.size()); ++i) {
-            int tid = omp_get_thread_num();
-            if (model.stage1.forward(eval_pool[i], ev1_ws[tid], 0ULL, true, 0, 0ULL) == eval_pool[i].label) ++ok1;
-            std::copy_n(ev1_ws[tid].scores.data(), nc, eval_s1_scores.data() + static_cast<size_t>(i) * nc);
-            if (a.tta > 1 && model.stage1.forward_tta(eval_pool[i], ev1_ws[tid], true, a.tta, flip, zero_border) == eval_pool[i].label) ++okt;
-        }
-        s1_ev_1x = 100.0 * ok1 / eval_pool.size();
-        s1_ev_tta = (a.tta > 1) ? (100.0 * okt / eval_pool.size()) : s1_ev_1x;
-        std::cout << "[Stage 1 Eval] 1x=" << std::fixed << std::setprecision(2) << s1_ev_1x
-                  << "% | tta(" << a.tta << "x)=" << s1_ev_tta << "%\n" << std::flush;
-    }
-
-    StackedVisionConfig sc;
-    sc.num_classes = tr_ds.num_classes;
-    sc.m_parts = a.parts;
-    sc.use_cls_map = (a.use_cls_map != 0);
-    sc.patch_filters = a.patch_filters;
-    sc.stage1_drop_den = a.stage1_drop_den;
-    sc.T_margin = a.stage2_T;
-    sc.spec_den = static_cast<uint32_t>(std::max(2, a.S));
-    sc.max_inc = (a.max_inc > 0) ? a.max_inc : 40;
-    sc.cutout_size = a.stage2_cutout;
-    sc.seed = a.seed;
-    if (a.stage2_clauses > 0) {
-        double r = static_cast<double>(a.stage2_clauses) / 14000.0;
-        sc.k_mid   = std::max(sc.num_classes * 2, static_cast<int>(3500 * r));
-        sc.k_d2    = std::max(sc.num_classes * 2, static_cast<int>(3000 * r));
-        sc.k_k5    = std::max(sc.num_classes * 2, static_cast<int>(3000 * r));
-        sc.k_wide  = std::max(sc.num_classes * 2, static_cast<int>(2000 * r));
-        sc.k_wide2 = std::max(sc.num_classes * 2, static_cast<int>(1500 * r));
-        sc.k_pyr   = std::max(sc.num_classes * 2, static_cast<int>(1000 * r));
-    }
-
-    model.freeze_stage1_and_init_stage2(sc, tr_ds.items, train_indices, eval_pool, a.run_probe != 0);
-
-    const int T_rf2 = sc.T_margin * 5;
-    const int T_jrf = (a.joint_T > 0) ? a.joint_T : (sc.T_margin * 10);
-    const int comb_T2 = sc.T_margin * std::max(1, a.comb_mult);
-    const int tot_ep2 = a.stage2_epochs + a.stage2_refine_epochs + a.joint_refine_epochs;
-
-    std::cout << "[Stage 2] channels=" << model.C_stage2
-              << " | clauses=" << model.stage1.total_clauses() << "+" << model.total_stage2_clauses()
-              << "=" << model.total_clauses()
-              << " | size=" << std::fixed << std::setprecision(2) << (model.total_compact_bytes() / 1048576.0) << " MB"
-              << " | epochs=" << a.stage2_epochs << "+" << a.stage2_refine_epochs << "+" << a.joint_refine_epochs << "\n" << std::flush;
-
-    std::vector<StackedVisionTM::Workspace> tr2_ws(batch_sz), ev2_ws(a.threads);
-    std::vector<StackedVisionTM::ThreadScratch> tr2_tscr(a.threads);
-    std::vector<Image> bimgs(batch_sz);
-    std::vector<uint64_t> aseeds(batch_sz), bseeds(batch_sz), cseeds(batch_sz);
-
-    auto eval_s2_quick = [&](const std::vector<Image>& pool, bool use_swa, bool inc_skip, double* s2_solo_out) -> double {
-        if (pool.empty()) return -1.0;
-        if (use_swa) model.prepare_stage2_swa();
-        const int np = static_cast<int>(pool.size());
-        const int nc = sc.num_classes;
-        const bool use_cached_s1 = inc_skip && sc.use_stage1_skip && (&pool == &eval_pool);
-        int ok_j = 0, ok_2 = 0;
-        #pragma omp parallel for reduction(+:ok_j,ok_2) schedule(static)
-        for (int i = 0; i < np; ++i) {
-            int tid = omp_get_thread_num();
-            int pred = model.forward(pool[i], ev2_ws[tid], 0ULL, use_swa, use_cached_s1 ? false : inc_skip);
-            if (use_cached_s1) {
-                const int* s1r = eval_s1_scores.data() + static_cast<size_t>(i) * nc;
-                int best_y = 0, best_s = -2000000000;
-                for (int y = 0; y < nc; ++y) {
-                    int sj = ev2_ws[tid].joint_scores[y]
-                           + static_cast<int>((static_cast<int64_t>(s1r[y]) * sc.skip_num) / std::max(1, sc.skip_den));
-                    if (y == 0 || sj > best_s) { best_s = sj; best_y = y; }
-                }
-                pred = best_y;
-            }
-            if (pred == pool[i].label) ++ok_j;
-            if (s2_solo_out) {
-                int b2 = 0;
-                for (int y = 1; y < nc; ++y)
-                    if (ev2_ws[tid].s2_scores[y] > ev2_ws[tid].s2_scores[b2]) b2 = y;
-                if (b2 == pool[i].label) ++ok_2;
-            }
-        }
-        if (s2_solo_out) *s2_solo_out = 100.0 * ok_2 / np;
-        return 100.0 * ok_j / np;
-    };
-
-    for (int ep = 1; ep <= tot_ep2; ++ep) {
-        const bool is_cl = (ep <= a.stage2_epochs);
-        const bool is_s2_rf = (!is_cl && ep <= a.stage2_epochs + a.stage2_refine_epochs);
-        const bool is_joint = (ep > a.stage2_epochs + a.stage2_refine_epochs);
-
-        if (ep == a.stage2_epochs + 1 || ep == a.stage2_epochs + a.stage2_refine_epochs + 1) {
-            if (a.refine_drop_den > 1) model.set_stage2_drop(1U, static_cast<uint32_t>(a.refine_drop_den));
-            else model.set_stage2_drop(0, 0);
-            model.reset_stage2_swa(true);
-        }
-
-        for (int i = n_train - 1; i > 0; --i)
-            std::swap(order[i], order[static_cast<int>(rng.bounded(static_cast<uint32_t>(i + 1)))]);
-
-        int cur_sh = is_cl ? a.max_shift : std::max(1, a.max_shift - 1);
-        int cur_dg = is_cl ? a.max_deg : (a.max_deg / 2);
-        int cur_cut = is_cl ? sc.cutout_size : std::max(0, sc.cutout_size - 1);
-        int tr_ok = 0;
-        const bool need_seed = is_cl || (a.refine_drop_den > 1);
-
-        for (int b0 = 0; b0 < n_train; b0 += batch_sz) {
-            int bN = std::min(batch_sz, n_train - b0);
-            for (int b = 0; b < bN; ++b) {
-                aseeds[b] = rng.next_u64() | 1ULL;
-                bseeds[b] = need_seed ? (rng.next_u64() | 1ULL) : 0ULL;
-                cseeds[b] = cur_cut > 0 ? (rng.next_u64() | 1ULL) : 0ULL;
-            }
-            #pragma omp parallel for schedule(static) reduction(+:tr_ok)
-            for (int b = 0; b < bN; ++b) {
-                int tid = omp_get_thread_num();
-                FastRNG ar(aseeds[b]);
-                bimgs[b] = augment_image(tr_ds.items[order[b0 + b]], ar, flip, cur_sh, cur_dg, jitter, zero_border);
-                int pred = model.forward(bimgs[b], tr2_ws[b], bseeds[b], false, is_joint, cur_cut, cseeds[b], false, &tr2_tscr[tid]);
-                if (pred == bimgs[b].label) ++tr_ok;
-            }
-            if (is_cl) {
-                int cp = (a.comb_ep > 0 && ep >= a.comb_ep) ? a.comb_pct : 0;
-                model.backward_batch_clauses(bimgs.data(), tr2_ws.data(), bN, rng, cp > 0 ? comb_T2 : 0, cp);
-            } else if (is_s2_rf) {
-                model.backward_batch_weights(bimgs.data(), tr2_ws.data(), bN, rng, T_rf2, a.w_max_refine, false);
-            } else {
-                model.backward_batch_weights(bimgs.data(), tr2_ws.data(), bN, rng, T_jrf, a.w_max_refine, true);
-            }
-            if ((b0 + bN) % 10000 < batch_sz && (ep >= 2 || !is_cl)) model.accumulate_stage2_swa();
-        }
-        if (!is_cl) model.decay_stage2_weights(64);
-        if (ep >= 2 || !is_cl) model.accumulate_stage2_swa();
-
-        double s2_solo = 0.0;
-        double acc_j = eval_s2_quick(eval_pool, model.joint_swa_count > 0, is_joint, &s2_solo);
-        double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const char* ph = is_cl ? " [clauses]      " : (is_s2_rf ? " [weights]      " : " [joint-weights]");
-        std::cout << "  Stage 2 | Epoch " << std::setw(2) << ep << "/" << tot_ep2 << ph
-                  << " | train=" << std::fixed << std::setprecision(2) << (100.0 * tr_ok / n_train) << "%"
-                  << " | stage2=" << s2_solo << "%"
-                  << " | total=" << acc_j << "%"
-                  << " | " << std::setprecision(1) << el << "s\n" << std::flush;
     }
 
     auto eval_both = [&](const std::vector<Image>& pool, bool use_swa, int views,
@@ -639,7 +649,7 @@ static int run_stacked_vision(const Args& a) {
         if (pool.empty()) return;
         if (use_swa) model.prepare_stage2_swa();
         const int np = static_cast<int>(pool.size());
-        const int nc = sc.num_classes;
+        const int nc = model.cfg.num_classes;
         int ok_r = 0, ok_c = 0, ok_2 = 0, ok_5 = 0;
         #pragma omp parallel for reduction(+:ok_r,ok_c,ok_2,ok_5) schedule(static)
         for (int i = 0; i < np; ++i) {
@@ -678,17 +688,24 @@ static int run_stacked_vision(const Args& a) {
     };
 
     const bool swa_fin = (model.joint_swa_count > 0);
-    model.compute_train_centring(tr_ds.items, train_indices, swa_fin, true, 5000);
+    if (a.load_path.empty()) {
+        model.compute_train_centring(tr_ds.items, train_indices, swa_fin, true, 5000);
+    }
+    if (!a.save_path.empty()) {
+        model.save_checkpoint(a.save_path);
+        std::cout << "  Saved StackedVisionTM checkpoint: " << a.save_path << "\n" << std::flush;
+    }
 
+    const int nc_fin = model.cfg.num_classes;
     double s2_1x = 0.0, s2_tta = 0.0;
     double ev_1x_raw = -1.0, ev_1x_cen = -1.0, ev_tta_raw = -1.0, ev_tta_cen = -1.0, ev_top5 = -1.0;
     eval_both(eval_pool, swa_fin, 1, ev_1x_raw, ev_1x_cen, &s2_1x);
-    if (a.tta > 1) eval_both(eval_pool, swa_fin, a.tta, ev_tta_raw, ev_tta_cen, &s2_tta, sc.num_classes >= 20 ? &ev_top5 : nullptr);
+    if (a.tta > 1) eval_both(eval_pool, swa_fin, a.tta, ev_tta_raw, ev_tta_cen, &s2_tta, nc_fin >= 20 ? &ev_top5 : nullptr);
     else { ev_tta_raw = ev_1x_raw; ev_tta_cen = ev_1x_cen; s2_tta = s2_1x; }
 
     double te_1x_raw = -1.0, te_1x_cen = -1.0, te_tta_raw = -1.0, te_tta_cen = -1.0, te_top5 = -1.0;
     eval_both(te_ds.items, swa_fin, 1, te_1x_raw, te_1x_cen);
-    if (a.tta > 1) eval_both(te_ds.items, swa_fin, a.tta, te_tta_raw, te_tta_cen, nullptr, sc.num_classes >= 20 ? &te_top5 : nullptr);
+    if (a.tta > 1) eval_both(te_ds.items, swa_fin, a.tta, te_tta_raw, te_tta_cen, nullptr, nc_fin >= 20 ? &te_top5 : nullptr);
     else { te_tta_raw = te_1x_raw; te_tta_cen = te_1x_cen; }
 
     std::cout << "\n[Result] stage1=" << std::fixed << std::setprecision(2) << s1_ev_1x << "%/" << s1_ev_tta
@@ -697,7 +714,7 @@ static int run_stacked_vision(const Args& a) {
               << "% | val_centred=" << ev_1x_cen << "%/" << ev_tta_cen
               << "% | test_raw=" << te_1x_raw << "%/" << te_tta_raw
               << "% | test_centred=" << te_1x_cen << "%/" << te_tta_cen << "%";
-    if (sc.num_classes >= 20) std::cout << " | top5=" << ev_top5 << "%/" << te_top5 << "%";
+    if (nc_fin >= 20) std::cout << " | top5=" << ev_top5 << "%/" << te_top5 << "%";
     std::cout << " | clauses=" << model.total_clauses()
               << " | size=" << (model.total_compact_bytes() / 1048576.0) << " MB\n";
     return 0;

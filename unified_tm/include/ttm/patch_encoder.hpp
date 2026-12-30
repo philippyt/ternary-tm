@@ -680,6 +680,48 @@ struct WhitenedPatchEncoder {
             }
         }
     }
+
+    void save_bin(std::ostream& os) const {
+        zca.save_bin(os);
+        int hdr[12] = {
+            M, twin_pol ? 1 : 0, dual_tau ? 1 : 0, tau2_q8,
+            mis_pen, max_inc_l1, S_l1, n_dc_map,
+            C_out, D_feat, W64_feat, ac_only_mode ? 1 : 0
+        };
+        os.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        os.write(reinterpret_cast<const char*>(ta.data()), ta.size() * sizeof(int8_t));
+        os.write(reinterpret_cast<const char*>(inc_pos.data()), inc_pos.size() * sizeof(uint64_t));
+        os.write(reinterpret_cast<const char*>(inc_neg.data()), inc_neg.size() * sizeof(uint64_t));
+        os.write(reinterpret_cast<const char*>(n_inc.data()), n_inc.size() * sizeof(uint8_t));
+        os.write(reinterpret_cast<const char*>(thr_lo_p.data()), thr_lo_p.size() * sizeof(int16_t));
+        os.write(reinterpret_cast<const char*>(thr_hi_p.data()), thr_hi_p.size() * sizeof(int16_t));
+        os.write(reinterpret_cast<const char*>(thr_lo_n.data()), thr_lo_n.size() * sizeof(int16_t));
+        os.write(reinterpret_cast<const char*>(thr_hi_n.data()), thr_hi_n.size() * sizeof(int16_t));
+    }
+
+    void load_bin(std::istream& is) {
+        zca.load_bin(is);
+        int hdr[12] = {};
+        is.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        M = hdr[0]; twin_pol = (hdr[1] != 0); dual_tau = (hdr[2] != 0); tau2_q8 = hdr[3];
+        mis_pen = hdr[4]; max_inc_l1 = hdr[5]; S_l1 = hdr[6]; n_dc_map = hdr[7];
+        C_out = hdr[8]; D_feat = hdr[9]; W64_feat = hdr[10]; ac_only_mode = (hdr[11] != 0);
+        ta.resize(static_cast<size_t>(M) * D_feat);
+        inc_pos.resize(static_cast<size_t>(M) * 2);
+        inc_neg.resize(static_cast<size_t>(M) * 2);
+        n_inc.resize(M);
+        thr_lo_p.resize(M); thr_hi_p.resize(M);
+        thr_lo_n.resize(M); thr_hi_n.resize(M);
+        is.read(reinterpret_cast<char*>(ta.data()), ta.size() * sizeof(int8_t));
+        is.read(reinterpret_cast<char*>(inc_pos.data()), inc_pos.size() * sizeof(uint64_t));
+        is.read(reinterpret_cast<char*>(inc_neg.data()), inc_neg.size() * sizeof(uint64_t));
+        is.read(reinterpret_cast<char*>(n_inc.data()), n_inc.size() * sizeof(uint8_t));
+        is.read(reinterpret_cast<char*>(thr_lo_p.data()), thr_lo_p.size() * sizeof(int16_t));
+        is.read(reinterpret_cast<char*>(thr_hi_p.data()), thr_hi_p.size() * sizeof(int16_t));
+        is.read(reinterpret_cast<char*>(thr_lo_n.data()), thr_lo_n.size() * sizeof(int16_t));
+        is.read(reinterpret_cast<char*>(thr_hi_n.data()), thr_hi_n.size() * sizeof(int16_t));
+        build_ac_dc_masks();
+    }
 };
 
 struct ProbeResult {

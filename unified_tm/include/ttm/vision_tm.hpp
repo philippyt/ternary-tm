@@ -642,9 +642,7 @@ struct VisionTM {
         return tot;
     }
 
-    void save_checkpoint(const std::string& path) const {
-        std::ofstream os(path, std::ios::binary);
-        if (!os) throw std::runtime_error("Cannot open checkpoint for writing: " + path);
+    void save_bin(std::ostream& os) const {
         for (const auto& br : branches) br.save_bin(os);
         os.write(reinterpret_cast<const char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
         os.write(reinterpret_cast<const char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
@@ -652,9 +650,7 @@ struct VisionTM {
         os.write(reinterpret_cast<const char*>(&jtag), sizeof(int));
     }
 
-    void load_checkpoint(const std::string& path) {
-        std::ifstream is(path, std::ios::binary);
-        if (!is) throw std::runtime_error("Cannot open checkpoint for reading: " + path);
+    void load_bin(std::istream& is) {
         for (auto& br : branches) br.load_bin(is);
         is.read(reinterpret_cast<char*>(joint_bias.data()), joint_bias.size() * sizeof(int32_t));
         is.read(reinterpret_cast<char*>(joint_bias_acc.data()), joint_bias_acc.size() * sizeof(int64_t));
@@ -662,6 +658,18 @@ struct VisionTM {
         is.read(reinterpret_cast<char*>(&jtag), sizeof(int));
         joint_swa_equal_mode = (jtag < 0);
         joint_swa_count = joint_swa_equal_mode ? -jtag : jtag;
+    }
+
+    void save_checkpoint(const std::string& path) const {
+        std::ofstream os(path, std::ios::binary);
+        if (!os) throw std::runtime_error("Cannot open checkpoint for writing: " + path);
+        save_bin(os);
+    }
+
+    void load_checkpoint(const std::string& path) {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) throw std::runtime_error("Cannot open checkpoint for reading: " + path);
+        load_bin(is);
     }
 };
 

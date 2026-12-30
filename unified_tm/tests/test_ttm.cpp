@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <numeric>
 #include <vector>
@@ -213,6 +214,22 @@ static void test_stacked_vision_end_to_end() {
         int32_t expected = static_cast<int32_t>(static_cast<int64_t>(sa_raw[y]) - static_cast<int64_t>(sum_w) * m.train_mean_offset[y]);
         assert(sb_cen[y] == expected);
     }
+
+    const std::string ckpt_path = "test_stacked_vision_roundtrip.sttm";
+    m.save_checkpoint(ckpt_path);
+    StackedVisionTM m2;
+    m2.load_checkpoint(ckpt_path);
+    std::remove(ckpt_path.c_str());
+    StackedVisionTM::Workspace w1, w2;
+    assert(m.forward(va[0], w1, 0ULL, true, true, 0, 0ULL, true) ==
+           m2.forward(va[0], w2, 0ULL, true, true, 0, 0ULL, true));
+    assert(w1.s1_scores == w2.s1_scores);
+    assert(w1.s2_scores == w2.s2_scores);
+    assert(w1.joint_scores == w2.joint_scores);
+    std::vector<int32_t> s2_raw, s2_cen;
+    m2.forward_tta(va[0], w2, true, true, 6, true, false, false, &s2_raw);
+    m2.forward_tta(va[0], w2, true, true, 6, true, false, true, &s2_cen);
+    assert(s2_raw == sa_raw && s2_cen == sb_cen);
 
     std::vector<Image> gtr, gva;
     for (int i = 0; i < 32; ++i) gtr.push_back(make_synth_image(28, 28, 1, i % 4, rng));

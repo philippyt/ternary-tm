@@ -10,6 +10,7 @@
 
 All outputs live in unified_tm/data/ (gitignored).
 """
+import argparse
 import gzip
 import os
 import struct
@@ -336,13 +337,39 @@ def prepare_tiny_imagenet():
     write_utm_img_bin(out_te, xte, yte, 200)
 
 
+DATASETS = {
+    "mnist": lambda: prepare_idx_dataset("mnist", "https://storage.googleapis.com/cvdf-datasets/mnist/"),
+    "kmnist": lambda: prepare_idx_dataset("kmnist", "http://codh.rois.ac.jp/kmnist/dataset/kmnist/"),
+    "fmnist": lambda: prepare_idx_dataset("fmnist", "http://fashion-mnist.s3-website.eu-central-1.amazonaws.com/"),
+    "cifar10": prepare_cifar10,
+    "cifar100": prepare_cifar100,
+    "imdb": lambda: prepare_imdb(max_features=65535),
+    "amazon_sales": lambda: prepare_amazon_sales(noise_ratio=0.20),
+    "tiny_imagenet": prepare_tiny_imagenet,
+}
+ALIASES = {
+    "fashion_mnist": "fmnist",
+    "fashion-mnist": "fmnist",
+    "tiny-imagenet": "tiny_imagenet",
+}
+
+
 if __name__ == "__main__":
-    prepare_idx_dataset("mnist", "https://storage.googleapis.com/cvdf-datasets/mnist/")
-    prepare_idx_dataset("kmnist", "http://codh.rois.ac.jp/kmnist/dataset/kmnist/")
-    prepare_idx_dataset("fmnist", "http://fashion-mnist.s3-website.eu-central-1.amazonaws.com/")
-    prepare_cifar10()
-    prepare_cifar100()
-    prepare_imdb(max_features=65535)
-    prepare_amazon_sales(noise_ratio=0.20)
-    prepare_tiny_imagenet()
-    print("ALL 8 DATASETS PREPARED SUCCESSFULLY!")
+    valid = ["all"] + list(DATASETS.keys()) + list(ALIASES.keys())
+    parser = argparse.ArgumentParser(description="Download and pack unified_tm datasets.")
+    parser.add_argument(
+        "--dataset",
+        nargs="+",
+        default=["all"],
+        choices=valid,
+        help="Dataset(s) to prepare (default: all).",
+    )
+    args = parser.parse_args()
+    targets = list(DATASETS.keys()) if "all" in args.dataset else [ALIASES.get(d, d) for d in args.dataset]
+    seen = set()
+    for name in targets:
+        if name in seen:
+            continue
+        seen.add(name)
+        DATASETS[name]()
+    print(f"Prepared: {', '.join(seen)}")
