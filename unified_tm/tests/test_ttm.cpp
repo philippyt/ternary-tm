@@ -213,6 +213,20 @@ static void test_stacked_vision_end_to_end() {
         int32_t expected = static_cast<int32_t>(static_cast<int64_t>(sa_raw[y]) - static_cast<int64_t>(sum_w) * m.train_mean_offset[y]);
         assert(sb_cen[y] == expected);
     }
+
+    std::vector<Image> gtr, gva;
+    for (int i = 0; i < 32; ++i) gtr.push_back(make_synth_image(28, 28, 1, i % 4, rng));
+    for (int i = 0; i < 8; ++i)  gva.push_back(make_synth_image(28, 28, 1, i % 4, rng));
+    std::vector<int> gidx(gtr.size());
+    std::iota(gidx.begin(), gidx.end(), 0);
+    VisionConfig gvc = vcfg;
+    gvc.H = 28; gvc.W = 28; gvc.C = 1;
+    StackedVisionTM gm;
+    gm.stage1.init(gvc);
+    gm.freeze_stage1_and_init_stage2(sc, gtr, gidx, gva, false);
+    StackedVisionTM::Workspace gws;
+    gm.forward(gva[0], gws, 0ULL, false, true);
+    assert(gws.m1.H == 16 && gws.m1.W == 16 && gws.m1.C == gm.C_stage2);
     std::cout << "[PASS] test_stacked_vision_end_to_end\n";
 }
 

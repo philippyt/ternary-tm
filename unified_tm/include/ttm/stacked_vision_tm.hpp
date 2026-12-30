@@ -438,11 +438,18 @@ struct StackedVisionTM {
         patch_enc.encode_to_16x16(img, zca_pbuf, m1_zca);
         out16.resize(16, 16, C_stage2);
         const int c1 = m1_ext.C, c2 = m1_zca.C;
+        const int zy0 = (16 - m1_zca.H) / 2;
+        const int zx0 = (16 - m1_zca.W) / 2;
         for (int y = 0; y < 16; ++y) {
+            int zy = y - zy0;
+            bool y_ok = (zy >= 0 && zy < m1_zca.H);
             for (int x = 0; x < 16; ++x) {
                 int8_t* dst = out16.pixel_ptr(y, x);
                 std::copy_n(m1_ext.pixel_ptr(y, x), c1, dst);
-                std::copy_n(m1_zca.pixel_ptr(y, x), c2, dst + c1);
+                int zx = x - zx0;
+                if (y_ok && zx >= 0 && zx < m1_zca.W) {
+                    std::copy_n(m1_zca.pixel_ptr(zy, zx), c2, dst + c1);
+                }
             }
         }
     }
