@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="728" height="1088" viewBox="0 0 728 1088">
+  <style>
+    text {
+      fill: #000000;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+  </style>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#000000" />
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="728" height="1088" fill="#ffffff" />
+
+  <g transform="translate(16,16)">
+    <text x="348" y="24" text-anchor="middle" font-size="16" font-weight="700">StackedVisionTM Architecture (RGB 32x32x3, C = 10)</text>
+
+    <rect x="128" y="38" width="440" height="50" fill="#ffffff" stroke="#000000" stroke-width="1.5" />
+    <text x="348" y="57" text-anchor="middle" font-size="13" font-weight="700">Input Image: 32x32x3 RGB (C = 10 classes)</text>
+    <text x="348" y="76" text-anchor="middle" font-size="11">General Stage 2 width: 512 + 2C (grayscale 28x28x1 uses separate dims)</text>
+
+    <line x1="348" y1="88" x2="348" y2="108" stroke="#000000" stroke-width="1.4" />
+    <line x1="210" y1="108" x2="546" y2="108" stroke="#000000" stroke-width="1.4" />
+    <line x1="210" y1="108" x2="210" y2="128" stroke="#000000" stroke-width="1.4" marker-end="url(#arr)" />
+    <line x1="546" y1="108" x2="546" y2="128" stroke="#000000" stroke-width="1.4" marker-end="url(#arr)" />
+
+    <rect x="20" y="130" width="380" height="232" fill="#ffffff" stroke="#000000" stroke-width="1.6" />
+    <text x="32" y="150" font-size="12.5" font-weight="700">Stage 1: Dual-View VisionTM (56,000 clauses, 12 bins each)</text>
+
+    <rect x="32" y="162" width="172" height="122" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="118" y="180" text-anchor="middle" font-size="11.5" font-weight="700">View 0 (28,000 clauses)</text>
+    <text x="118" y="198" text-anchor="middle" font-size="10.5">32x32x64 ternary channels</text>
+    <text x="118" y="214" text-anchor="middle" font-size="10.5">HOG, edges, color, Sobel</text>
+    <line x1="42" y1="224" x2="194" y2="224" stroke="#000000" stroke-width="0.9" />
+    <text x="118" y="241" text-anchor="middle" font-size="10.5" class="mono">hires  3x3 s2  (6k)</text>
+    <text x="118" y="256" text-anchor="middle" font-size="10.5" class="mono">hires2 3x3 s2  (4k)</text>
+    <text x="118" y="271" text-anchor="middle" font-size="10.5" class="mono">mid 3x3 (10k), coarse (8k)</text>
+
+    <rect x="216" y="162" width="172" height="122" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="302" y="180" text-anchor="middle" font-size="11.5" font-weight="700">View 1 (28,000 clauses)</text>
+    <text x="302" y="198" text-anchor="middle" font-size="10.5">32x32x64 ternary channels</text>
+    <text x="302" y="214" text-anchor="middle" font-size="10.5">Opponent color, DoG, grad</text>
+    <line x1="226" y1="224" x2="378" y2="224" stroke="#000000" stroke-width="0.9" />
+    <text x="302" y="241" text-anchor="middle" font-size="10.5" class="mono">hires  3x3 s2  (6k)</text>
+    <text x="302" y="256" text-anchor="middle" font-size="10.5" class="mono">hires2 3x3 s2  (4k)</text>
+    <text x="302" y="271" text-anchor="middle" font-size="10.5" class="mono">mid 3x3 (10k), coarse (8k)</text>
+
+    <rect x="32" y="296" width="356" height="54" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="210" y="315" text-anchor="middle" font-size="11.5" font-weight="700">PartExtractor (frozen Stage 1 features)</text>
+    <text x="210" y="332" text-anchor="middle" font-size="10.5">240 top discriminative clauses + 2C class evidence maps</text>
+    <text x="210" y="345" text-anchor="middle" font-size="10.5">Output: 16x16x(240 + 2C) = 16x16x260 ternary map</text>
+
+    <rect x="416" y="130" width="260" height="232" fill="#ffffff" stroke="#000000" stroke-width="1.6" />
+    <text x="546" y="150" text-anchor="middle" font-size="12.5" font-weight="700">Unsupervised ZCA Patch Encoder</text>
+
+    <rect x="428" y="164" width="236" height="54" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="546" y="182" text-anchor="middle" font-size="11" font-weight="700">1. Local ZCA Whitening (4x4x3)</text>
+    <text x="546" y="198" text-anchor="middle" font-size="10.5">48 dims -> dual thresholds -> 96 trits</text>
+    <text x="546" y="212" text-anchor="middle" font-size="10.5">Stride 2 over 32x32 -> 16x16 grid</text>
+
+    <line x1="546" y1="218" x2="546" y2="232" stroke="#000000" stroke-width="1.3" marker-end="url(#arr)" />
+
+    <rect x="428" y="234" width="236" height="54" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="546" y="252" text-anchor="middle" font-size="11" font-weight="700">2. 128 WTA Unsupervised Clauses</text>
+    <text x="546" y="268" text-anchor="middle" font-size="10.5">Competitive winner-take-all Type I TA</text>
+    <text x="546" y="282" text-anchor="middle" font-size="10.5">Dual polarity (+/-) -> 256 channels</text>
+
+    <line x1="546" y1="288" x2="546" y2="302" stroke="#000000" stroke-width="1.3" marker-end="url(#arr)" />
+
+    <rect x="428" y="304" width="236" height="46" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="546" y="322" text-anchor="middle" font-size="11" font-weight="700">3. + 16 Color DC Ternary Channels</text>
+    <text x="546" y="339" text-anchor="middle" font-size="10.5">Output: 16x16x272 ternary map</text>
+
+    <path d="M 20 245 L 8 245 L 8 815 L 82 815" fill="none" stroke="#000000" stroke-width="1.4" stroke-dasharray="5,4" marker-end="url(#arr)" />
+    <rect x="13" y="458" width="16" height="122" fill="#ffffff" stroke="none" />
+    <text x="23" y="519" text-anchor="middle" font-size="10.5" font-weight="700" transform="rotate(-90 23 519)">Stage 1 Skip S1[c]</text>
+
+    <line x1="210" y1="362" x2="210" y2="386" stroke="#000000" stroke-width="1.4" />
+    <line x1="546" y1="362" x2="546" y2="386" stroke="#000000" stroke-width="1.4" />
+    <line x1="210" y1="386" x2="546" y2="386" stroke="#000000" stroke-width="1.4" />
+    <line x1="378" y1="386" x2="378" y2="404" stroke="#000000" stroke-width="1.4" marker-end="url(#arr)" />
+
+    <rect x="116" y="406" width="524" height="46" fill="#ffffff" stroke="#000000" stroke-width="1.5" />
+    <text x="378" y="425" text-anchor="middle" font-size="12.5" font-weight="700">Stage 2 Ternary Feature Map: 16x16x(512 + 2C) = 16x16x532</text>
+    <text x="378" y="443" text-anchor="middle" font-size="10.5">240 Stage 1 parts + 2C class evidence maps + 256 ZCA patch channels + 16 color DC</text>
+
+    <line x1="378" y1="452" x2="378" y2="472" stroke="#000000" stroke-width="1.4" marker-end="url(#arr)" />
+
+    <rect x="40" y="474" width="636" height="270" fill="#ffffff" stroke="#000000" stroke-width="1.6" />
+    <text x="54" y="494" font-size="12.5" font-weight="700">Stage 2: Multi-Scale TM Heads (42,000 clauses total)</text>
+
+    <text x="54" y="514" font-size="11" font-weight="700">Full-resolution 16x16x532 convolutional heads (12 spatial output bins each, grade cap 4):</text>
+    <rect x="54" y="522" width="194" height="48" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="151" y="541" text-anchor="middle" font-size="11.5" font-weight="700" class="mono">s2_mid (10,500)</text>
+    <text x="151" y="558" text-anchor="middle" font-size="10.5">3x3, stride 1, dil 1, a/b=1/2</text>
+
+    <rect x="261" y="522" width="194" height="48" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="358" y="541" text-anchor="middle" font-size="11.5" font-weight="700" class="mono">s2_d2 (9,000)</text>
+    <text x="358" y="558" text-anchor="middle" font-size="10.5">3x3, stride 1, dil 2, a/b=1/2</text>
+
+    <rect x="468" y="522" width="194" height="48" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="565" y="541" text-anchor="middle" font-size="11.5" font-weight="700" class="mono">s2_k5 (9,000)</text>
+    <text x="565" y="558" text-anchor="middle" font-size="10.5">5x5, stride 1, dil 1, a/b=1/2</text>
+
+    <line x1="358" y1="570" x2="358" y2="585" stroke="#000000" stroke-width="1.3" marker-end="url(#arr)" />
+    <rect x="148" y="587" width="420" height="24" fill="#ffffff" stroke="#000000" stroke-width="1.1" />
+    <text x="358" y="603" text-anchor="middle" font-size="10.5" font-weight="700">2x2 Non-Saturating Ternary Pool -> 8x8x532 (and 4x4x532 for s2_pyr)</text>
+    <line x1="164" y1="611" x2="164" y2="624" stroke="#000000" stroke-width="1.2" marker-end="url(#arr)" />
+    <line x1="364" y1="611" x2="364" y2="624" stroke="#000000" stroke-width="1.2" marker-end="url(#arr)" />
+    <line x1="564" y1="611" x2="564" y2="624" stroke="#000000" stroke-width="1.2" marker-end="url(#arr)" />
+
+    <rect x="54" y="626" width="194" height="58" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="151" y="644" text-anchor="middle" font-size="11.5" font-weight="700" class="mono">s2_wide (6,000)</text>
+    <text x="151" y="660" text-anchor="middle" font-size="10.5">8x8 conv, 3x3 dil 1, a/b=2/5</text>
+    <text x="151" y="675" text-anchor="middle" font-size="10.5">12 output bins, grade cap 4</text>
+
+    <rect x="261" y="626" width="194" height="58" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="358" y="644" text-anchor="middle" font-size="11.5" font-weight="700" class="mono">s2_wide2 (4,500)</text>
+    <text x="358" y="660" text-anchor="middle" font-size="10.5">8x8 conv, 3x3 dil 2, a/b=2/5</text>
+    <text x="358" y="675" text-anchor="middle" font-size="10.5">12 output bins, grade cap 4</text>
+
+    <rect x="468" y="626" width="194" height="58" fill="#ffffff" stroke="#000000" stroke-width="1.2" />
+    <text x="565" y="644" text-anchor="middle" font-size="11.5" font-weight="700" class="mono">s2_pyr (3,000, flat)</text>
+    <text x="565" y="660" text-anchor="middle" font-size="10.5">4x4 + (16+4+1) = 37 input slots</text>
+    <text x="565" y="675" text-anchor="middle" font-size="10.5">No bins, cap 16, T/3 -> 3x vote</text>
+
+    <text x="358" y="706" text-anchor="middle" font-size="10.5">5 ConvHeads accumulate graded fires into 12 spatial bins (4 quadrants, 3H, 3V, center, global; caps 6 local / 8 global).</text>
+    <text x="358" y="723" text-anchor="middle" font-size="10.5">s2_pyr is non-convolutional: each clause emits 1 scalar grade (0..16) times 1 weight per class, scaled by 3 in the sum.</text>
+
+    <line x1="378" y1="744" x2="378" y2="764" stroke="#000000" stroke-width="1.4" marker-end="url(#arr)" />
+
+    <rect x="84" y="766" width="592" height="96" fill="#ffffff" stroke="#000000" stroke-width="1.6" />
+    <text x="380" y="786" text-anchor="middle" font-size="12.5" font-weight="700">Joint Class Score and Prediction (98,000 clauses total)</text>
+    <text x="380" y="807" text-anchor="middle" font-size="11" class="mono">S[c] = S1_skip[c] + sum_{h,k,b=1..12} W[h,k,b,c]*bin(h,k,b) + 3*s2_pyr[c] + b_eff[c]</text>
+    <text x="380" y="827" text-anchor="middle" font-size="10.5">Conv sum over 5 ConvHeads h; single inference bias b_eff[c] = joint_bias[c] - train_mean_offset[c]</text>
+    <text x="380" y="846" text-anchor="middle" font-size="11" font-weight="700">Prediction: y_hat = argmax_c S[c] (optional multi-view TTA sums S[c] across views)</text>
+
+    <rect x="20" y="880" width="656" height="162" fill="#ffffff" stroke="#000000" stroke-width="1.5" />
+    <text x="34" y="901" font-size="12" font-weight="700">Graded Kleene Clause Evaluation and Automaton Learning Rules (No Gradients)</text>
+
+    <text x="34" y="922" font-size="10.8" font-weight="700">1. Graded Kleene firing (per-literal -2 penalty, non-firing clauses output 0):</text>
+    <text x="48" y="938" font-size="10.5" class="mono">s = sum_{i=1..L} v_i, v_i in {+1 match, 0 unknown, -2 mismatch}; theta = max(1, ceil(L*a/b))</text>
+    <text x="48" y="954" font-size="10.5" class="mono">g = 0 if s &lt; theta, else min(cap, s - theta + 1)  [cap = 4 conv, cap = 16 pyr; never negative]</text>
+
+    <text x="34" y="976" font-size="10.8" font-weight="700">2. Clause literals and unsupervised patch clauses:</text>
+    <text x="48" y="992" font-size="10.5">Supervised literals: signed 3-action TA in [-64, +63] updated by stochastic Type I / Type II feedback.</text>
+    <text x="48" y="1007" font-size="10.5">Unsupervised ZCA clauses: competitive winner-take-all Type I TA feedback on best-matching 4x4 patch.</text>
+
+    <text x="34" y="1028" font-size="10.8" font-weight="700">3. Class weights and SWA: <tspan font-weight="400" font-size="10.5">int16 weights updated by +/-1 or +/-2 TA margin steps; SWA is integer epoch averaging.</tspan></text>
+  </g>
+</svg>

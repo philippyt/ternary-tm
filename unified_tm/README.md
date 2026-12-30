@@ -2,6 +2,10 @@
 
 Header-only C++17 library (`namespace ttm`) and CLI for ternary Tsetlin machines.
 
+## 2-Layer Ternary Architecture
+
+![2-layer ternary architecture](architecture.svg)
+
 ## Layout
 
 - `include/ttm/` - core library headers (`ClauseBank`, `ConvHead`, `PyramidHead`, `VisionTM`, `StackedVisionTM`, `SparseTM`, feature encoders, whitening, datasets)
