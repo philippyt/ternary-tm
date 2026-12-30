@@ -639,6 +639,17 @@ struct StackedVisionTM {
                 add_v(affine_image_int(img, -5, 1060, 0, 0, 0, zero_border), 1);
                 add_v(affine_image_int(img, +5, 1060, 0, 0, 0, zero_border), 1);
             }
+        } else if (num_views >= 5) {
+            add_v(shift_image(img, -1, 0), 1);
+            add_v(shift_image(img, +1, 0), 1);
+            add_v(shift_image(img, 0, -1), 1);
+            add_v(shift_image(img, 0, +1), 1);
+            if (num_views >= 9) {
+                add_v(affine_image_int(img, -5, 1024, 0, 0, 0, zero_border), 1);
+                add_v(affine_image_int(img, +5, 1024, 0, 0, 0, zero_border), 1);
+                add_v(affine_image_int(img,  0, 1080, 0, 0, 0, zero_border), 1);
+                add_v(affine_image_int(img,  0,  968, 0, 0, 0, zero_border), 1);
+            }
         }
         auto copy_vec = [&](const std::vector<int64_t>& src, std::vector<int32_t>* dst) {
             if (!dst) return;

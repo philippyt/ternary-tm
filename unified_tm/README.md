@@ -70,6 +70,6 @@ Sparse text / tabular model (IMDb / Amazon Sales):
 | CIFAR-10 | `VisionTM` | 56k | 10.75 MB | 81.04% | 82.14% (14x) |
 | MNIST | `VisionTM` | 27k | 4.80 MB | 99.30% | 99.36% (9x) |
 | K-MNIST | `VisionTM` | 27k | 4.80 MB | 96.29% | 96.43% (9x) |
-| Fashion-MNIST | `VisionTM` | 27k | 4.80 MB | 91.19% | 91.25% (14x) |
+| Fashion-MNIST | `VisionTM` | 56k | 10.93 MB | 91.96% | 92.64% (9x) |
 | IMDb | `SparseTM` | 400 | 0.20 MB | 89.28% | - |
 | Amazon Sales (20% noise) | `SparseTM` | 400 | 0.07 MB | 98.32% | - |

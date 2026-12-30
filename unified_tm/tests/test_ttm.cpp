@@ -227,6 +227,9 @@ static void test_stacked_vision_end_to_end() {
     StackedVisionTM::Workspace gws;
     gm.forward(gva[0], gws, 0ULL, false, true);
     assert(gws.m1.H == 16 && gws.m1.W == 16 && gws.m1.C == gm.C_stage2);
+    int gsum_w = 0;
+    gm.forward_tta(gva[0], gws, false, true, 9, false, true, false, nullptr, nullptr, nullptr, &gsum_w);
+    assert(gsum_w == 10);
     std::cout << "[PASS] test_stacked_vision_end_to_end\n";
 }
 

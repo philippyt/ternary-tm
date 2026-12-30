@@ -668,6 +668,14 @@ struct WhitenedPatchEncoder {
                     dst[ch++] = dual_trit(BY7, 0, 14); dst[ch++] = dual_trit(L3 - L7, +14, 6);
                     dst[ch++] = dual_trit(L3 - L7, -14, 6); dst[ch++] = dual_trit(RG3 - RG7, 0, 8);
                     dst[ch++] = dual_trit(BY3 - BY7, 0, 10); dst[ch++] = dual_trit(std::abs(L3 - L7), 18, 6);
+                } else if (n_dc_map >= 8 && img.C == 1) {
+                    int cy = y0, cx = x0, ch = n_rect;
+                    int l3 = box_mean(0, cy - 1, cx - 1, cy + 2, cx + 2);
+                    int l7 = box_mean(0, cy - 3, cx - 3, cy + 4, cx + 4);
+                    dst[ch++] = dual_trit(l3, 40, 14);  dst[ch++] = dual_trit(l3, 105, 18);
+                    dst[ch++] = dual_trit(l3, 175, 18); dst[ch++] = dual_trit(l7, 55, 16);
+                    dst[ch++] = dual_trit(l7, 130, 18); dst[ch++] = dual_trit(l3 - l7, +14, 6);
+                    dst[ch++] = dual_trit(l3 - l7, -14, 6); dst[ch++] = dual_trit(std::abs(l3 - l7), 18, 6);
                 }
             }
         }
