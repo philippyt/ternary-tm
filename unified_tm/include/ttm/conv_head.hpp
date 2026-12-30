@@ -344,7 +344,7 @@ inline void extract_halfmajor_patch_i8(const TernaryMap& in_map, int K_patch, in
             if (x >= 0 && x < in_map.W) {
                 const int8_t* src = in_map.pixel_ptr(y, x);
                 std::copy(src, src + C_half, dst + pix_idx * C_half);
-                std::copy(src + C_half, src + C, dst + H_dim + 6 + pix_idx * C_half);
+                std::copy(src + C_half, src + 2 * C_half, dst + H_dim + 6 + pix_idx * C_half);
             }
             ++pix_idx;
         }
@@ -1342,7 +1342,7 @@ struct PyramidHead {
                 int slot = y * m.W + x;
                 const int8_t* p = m.pixel_ptr(y, x);
                 std::copy(p, p + Ch, out.data() + slot * Ch);
-                std::copy(p + Ch, p + C, out.data() + H_dim + slot * Ch);
+                std::copy(p + Ch, p + 2 * Ch, out.data() + H_dim + slot * Ch);
             }
         }
         auto emit_grid = [&](int gy, int gx, int slot_base) {

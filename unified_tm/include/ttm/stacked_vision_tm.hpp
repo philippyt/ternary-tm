@@ -180,6 +180,7 @@ struct PartExtractor {
             }
         }
 
+        if (parts.size() & 1) parts.pop_back();
         const int M = static_cast<int>(parts.size());
         C_out = M + (use_cls_map ? (2 * num_classes) : 0);
 
